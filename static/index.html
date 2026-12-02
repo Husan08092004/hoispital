@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Klinika tashriflari</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1>Klinika tashriflari</h1>
+    <nav class="tabs" aria-label="Bo'limlar">
+      <a href="#stats" data-tab="stats">Statistika</a>
+      <a href="#line" data-tab="line">Kirish / Chiqish</a>
+      <a href="#staff" data-tab="staff">Xodimlar</a>
+      <a href="#camera" data-tab="camera">Kamera</a>
+    </nav>
+    <label class="date" id="date-wrap">Sana <input type="date" id="date"></label>
+  </div>
+</header>
+
+<main>
+  <!-- ======================= STATISTIKA ======================= -->
+  <div data-page="stats" class="page" hidden>
+    <section class="kpis">
+      <div class="card kpi"><div class="label"><i class="dot" style="background:var(--in)"></i>Kirdi</div><div class="val" id="k-in">–</div><div class="sub" id="g-in"></div></div>
+      <div class="card kpi"><div class="label"><i class="dot" style="background:var(--out)"></i>Chiqdi</div><div class="val" id="k-out">–</div><div class="sub" id="g-out"></div></div>
+      <div class="card kpi"><div class="label">Noyob tashrifchilar</div><div class="val" id="k-unique">–</div><div class="sub" id="k-repeat"></div></div>
+      <div class="card kpi"><div class="label">Hozir ichkarida</div><div class="val" id="k-inside">–</div><div class="sub" id="k-frame"></div></div>
+      <div class="card kpi"><div class="label">Xodimlar</div><div class="val" id="k-staff">–</div><div class="sub" id="k-staff2"></div></div>
+    </section>
+    <section class="grid2" style="margin-top:16px">
+      <div class="card">
+        <h2>Jonli kamera</h2>
+        <div class="stage" id="dash-stage"><img alt="Kamera tasviri"><svg aria-hidden="true"></svg></div>
+        <div class="status">Holat: <b id="cam">–</b><span id="fps"></span></div>
+        <p class="note">Jins yuz orqali taxminan aniqlanadi. Yuz kameraga ko'rinmasa "Noma'lum" bo'ladi. Yuz rasmlari saqlanmaydi.</p>
+      </div>
+      <div class="card">
+        <h2>Soatlar bo'yicha</h2>
+        <div class="legend"><span><i class="dot" style="background:var(--in)"></i>Kirdi</span><span><i class="dot" style="background:var(--out)"></i>Chiqdi</span></div>
+        <svg id="chart" role="img" aria-label="Soatlar bo'yicha kirgan va chiqqanlar"></svg>
+        <h2 style="margin-top:16px">Oxirgi hodisalar</h2>
+        <div id="recent"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ======================= KIRISH / CHIQISH ======================= -->
+  <div data-page="line" class="page" hidden>
+    <section class="editor">
+      <div class="card">
+        <div class="stage" id="edit-stage">
+          <img alt="Kamera tasviri: eshikni ramka bilan belgilang">
+          <svg role="application" aria-label="Eshik zonasi muharriri"></svg>
+          <div class="stage-msg" id="learning-msg" hidden></div>
+          <div class="flash" id="flash" hidden></div>
+        </div>
+        <p class="note" id="stage-note">Ramkani sudrab eshik ustiga qo'ying, burchaklaridagi doirachalarni tortib eshik o'lchamiga moslang. Ramkaning <b>pastki cheti eshik ostonasida</b> bo'lsin. Klaviatura: doirachani tanlab, strelkalar bilan suring.</p>
+      </div>
+
+      <div class="card panel">
+        <div class="step">
+          <h3><span class="n">1</span>Eshik qanday aniqlansin?</h3>
+          <div class="segmented" id="door-source" role="radiogroup" aria-label="Eshikni aniqlash usuli">
+            <button type="button" role="radio" data-source="auto" aria-checked="false">Avtomatik <small>tavsiya</small></button>
+            <button type="button" role="radio" data-source="manual" aria-checked="false">Qo'lda</button>
+          </div>
+          <div class="auto-box" id="auto-box"></div>
+        </div>
+
+        <div class="step" id="manual-step">
+          <h3><span class="n">2</span>Ramkani tekshiring</h3>
+          <p id="manual-hint">Tekshirish uchun ramkani ko'rsating: <b>ESHIK</b> ramkasi eshik o'rnida bo'lsin — eshik poldan tepasigacha ramka ichida, pastki cheti ostonada. Kerak bo'lsa sudrab to'g'rilang.</p>
+          <label class="switch"><input type="checkbox" id="show-frame"> Ramkani videoda ko'rsatish (tekshirish va to'g'rilash uchun)</label>
+          <p id="frame-hidden-note">Ramka yashirilgan, lekin kirish va chiqish shu joyda hisoblanadi.</p>
+          <div id="frame-tools"><button class="secondary" id="door-reset" type="button">Ramkani markazga qaytarish</button></div>
+          <ul class="howto">
+            <li><span class="badge in">✓ Kirdi</span> — eshikdan kirib, xonaga o'tgan odam</li>
+            <li><span class="badge out">✓ Chiqdi</span> — xonadan eshikka borib, chiqib ketgan odam</li>
+            <li><span class="badge cancel">—</span> eshik oldidan o'tib ketganlar sanalmaydi</li>
+          </ul>
+        </div>
+
+        <div class="step">
+          <h3><span class="n">3</span>Test qiling</h3>
+          <p>Testni yoqib, eshikdan kirib-chiqib ko'ring. Test vaqtida statistika yozilmaydi.</p>
+          <div class="testbar">
+            <button type="button" id="test-btn" class="secondary">▶ Test qilish</button>
+            <span class="live" id="test-live" hidden>Test ketmoqda</span>
+          </div>
+          <ul class="result-list" id="test-results" hidden></ul>
+          <label class="switch"><input type="checkbox" id="dev-mode"> Texnik ma'lumotni ko'rsatish</label>
+        </div>
+
+        <div class="footer">
+          <span class="dirty" id="door-dirty"></span>
+          <button type="button" class="secondary" id="door-cancel">Bekor qilish</button>
+          <button type="button" id="door-save">Sozlamalarni saqlash</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ======================= XODIMLAR ======================= -->
+  <div data-page="staff" class="page" hidden>
+    <section class="card">
+      <h2>Xodimlar</h2>
+      <p class="note" style="margin:0 0 12px">Xodim kameraga 1–2 metr masofada yuzi bilan qarab tursin, kadrda boshqa odam bo'lmasin. Ismini yozib "Kameradan qo'shish" ni bosing: 3 soniya davomida yuzi o'qiladi. Xodimlar bemorlar sonidan alohida hisoblanadi.</p>
+      <div class="grid2">
+        <div>
+          <form class="form" id="staff-form">
+            <label>Xodimning ismi<input name="name" required maxlength="60" autocomplete="off"></label>
+            <div><button type="submit">Kameradan qo'shish</button><span class="msg" id="staff-msg"></span></div>
+          </form>
+          <ul class="staff-list" id="staff-list"></ul>
+        </div>
+        <div class="stage" id="staff-stage"><img alt="Kamera tasviri"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ======================= KAMERA ======================= -->
+  <div data-page="camera" class="page" hidden>
+    <section class="card">
+      <h2>Kamera</h2>
+      <form class="form" id="camera-form">
+        <label>Kamera manbasi<input name="source" placeholder="0 yoki rtsp://..." autocomplete="off"></label>
+        <div><button type="submit">Kamerani saqlash</button><span class="msg" id="camera-msg"></span></div>
+      </form>
+      <p class="note"><b>0</b> — noutbukning o'z kamerasi. Hikvision: <code>rtsp://admin:PAROL@169.254.63.210:554/Streaming/Channels/102</code> (parolda <code>@</code> bo'lsa <code>%40</code> deb yozing).</p>
+    </section>
+  </div>
+</main>
+
+<div id="tip"></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+<script src="/static/door-editor.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

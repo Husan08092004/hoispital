@@ -1,0 +1,17 @@
+# Maxfiy: kamera paroli (settings.json), tashriflar bazasi va yuz izlari (visits.db), o'rganish ma'lumoti
+data/
+
+# Modellar — katta va o'z litsenziyasi bor; README "Modellarni yuklab olish" bo'limiga qarang
+models/*.pt
+models/*.onnx
+models/*.caffemodel
+models/*.prototxt
+!models/tracker.yaml
+
+# Python
+__pycache__/
+*.pyc
+
+# Vaqtinchalik
+*.tmp
+*.bak
