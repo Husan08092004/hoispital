@@ -3,6 +3,7 @@
 Ishga tushirish:  python app.py
 Sayt:             http://127.0.0.1:8080
 """
+import base64
 import datetime as dt
 import json
 import os
@@ -16,6 +17,7 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+import camera_link
 import checkin
 import patients
 import registry_client
@@ -219,7 +221,10 @@ class FrameReader(threading.Thread):
 # --------------------------------------------------------------------------- #
 class PeopleCounter(threading.Thread):
     LOST_AFTER = 10      # soniya: shuncha ko'rinmagan odamni unutamiz
-    LATE = 6.0           # chiziqdan o'tgach yuz shuncha soniya ichida ko'rinsa ham yoziladi
+    LATE_ID = 60.0       # hodisadan keyin shuncha soniya (odam kadrda ekan) jinsi va shaxsi aniqlanib boriladi:
+                         # eshik uzoqda, yuz odatda odam xonaga kirib kameraga yaqinlashgandagina ko'rinadi
+    OWNER_HOLD = 2.0     # bemor ismi egasi shuncha soniya ko'rinmasa, boshqa odamga o'tishi mumkin
+    ID_TRIES = 6        # yuz bor, lekin shuncha urinishda xodim/bemor topilmasa — anonim tashrifchi
     TEST_SECONDS = 180   # test rejimi shuncha soniyadan keyin o'zi to'xtaydi
     FLASH = 1.5          # "KIRDI"/"CHIQDI" yozuvi videoda shuncha soniya turadi
     PATIENT_CONFIRM = 2  # bemor moslik ketma-ket shuncha marta chiqsagina tasdiqlanadi (yolg'on moslikdan himoya)
@@ -252,14 +257,22 @@ class PeopleCounter(threading.Thread):
         self._qr = cv2.QRCodeDetector()
         self._last_remote_qr = None
         self._frame_no = 0
+        # web app'da yuzini ro'yxatdan o'tkazayotgan bemorlarni kamerada topib bog'lash (camera_link.py)
+        self.archive = camera_link.FaceArchive()
+        self._link_lock = threading.Lock()
+        self._link_sessions = []   # VPS'dan kelgan: {"id","started","finished","patient":{...},"next_try"}
         self._reset_tracks()
 
     def _reset_tracks(self):
         self._seen, self._who, self._conf, self._flash = {}, {}, {}, {}
         self._patient_confirm = patients.MatchConfirmer(self.PATIENT_CONFIRM)
+        self._patient_owner = {}  # patient_id -> (tid, o'xshashlik): bitta bemor — bitta odam
+        self._anchors = {}        # tid -> patient_id: 80%+ tanilgan trek, undan boshqa burchaklar o'rganiladi
+        self._learn_next, self._learn_added = {}, {}
         self._checkin = None  # QR orqali skanerlangan, hozir yuz kutilayotgan ro'yxatga olish: {"token_id","patient_id","deadline"}
         self._paths = {}     # tid -> [(vaqt, (x1, y1, x2, y2) 0..1)] — eshikni o'rganish uchun
         self._pending = {}   # tid -> {"eid", "dir", "until"}
+        self.archive.clear()  # kuzatuvchi qayta boshlansa trek raqamlari takrorlanishi mumkin
         self.lines.reset()
         self.zone.reset()
         self.faces.reset()
@@ -352,39 +365,167 @@ class PeopleCounter(threading.Thread):
             self.ok, self.status = True, "Ishlayapti"
 
     # ---------------------------------------------------------------- shaxs
-    def _identify(self, tid, direction):
-        """Yuz izi bo'yicha: (staff_id, visitor_id, patient_id). Yuz yo'q bo'lsa (None, None, None).
-        Tartib: xodim -> ro'yxatdan o'tgan bemor (vaqt bo'yicha tasdiqlangan) -> bugungi anonim
-        tashrifchi (hech kim sanashdan tushmaydi)."""
+    def _identify(self, tid):
+        """Yuz izi bo'yicha faqat xodim yoki ro'yxatdan o'tgan bemor: (staff_id, patient_id, yuz_bormi).
+        Bemor moslik ketma-ket PATIENT_CONFIRM marta chiqsagina tasdiqlanadi. Anonim tashrifchi bu yerda
+        YARATILMAYDI — u har kadrda chaqirilganda tashriflar sonini oshirib yuborardi (_assign_visitor)."""
+        emb = self.faces.embedding(tid)
+        side = self.faces.side_embedding(tid)
+        if emb is None and side is None:
+            return None, None, False
+        if emb is not None:
+            staff_id, _ = store.match_staff(emb)
+            if staff_id:
+                return staff_id, None, True
+        patient_id, _, score = self._match_patient(tid)
+        confirmed = self._patient_confirm.check(tid, patient_id)
+        if confirmed and not self._claim_patient(tid, confirmed, score):
+            confirmed = None
+        # faqat yon iz bo'lsa — anonim tashrifchi uchun "yuz bor" deb hisoblanmaydi (u to'g'ri yuz bilan ishlaydi)
+        return None, confirmed, emb is not None
+
+    def _match_patient(self, tid):
+        """To'g'ri qaragan va yon tomon izlaridan qaysi biri bemorga yaqinroq bo'lsa — o'sha.
+        Chegara (80%) ikkalasiga ham bir xil: yon iz bemorning o'rganilgan yon namunalari bilan solishtiriladi."""
+        best = (None, None, 0.0)
+        for emb in (self.faces.embedding(tid), self.faces.side_embedding(tid)):
+            if emb is not None:
+                res = patients.match_patient(emb)
+                if res[0] is not None and res[2] > best[2]:
+                    best = res
+        return best
+
+    # ---------------------------------------------------------------- web app sessiyasi -> kamera izi
+    LINK_EVERY = 1.0     # har bir sessiya shuncha soniyada bir tekshiriladi (CPU'ni tejash)
+
+    def add_link_session(self, session):
+        """RemoteBot ipidan chaqiriladi: bemor web app'da yuzini endi ro'yxatdan o'tkazdi."""
+        blob = session["patient"].get("selfie_embedding")
+        if not blob:
+            return
+        session = dict(session, selfie=np.frombuffer(base64.b64decode(blob), np.float32), next_try=0.0)
+        with self._link_lock:
+            self._link_sessions = [s for s in self._link_sessions if s["patient_id"] != session["patient_id"]]
+            self._link_sessions.append(session)
+        print(f"Kamera bog'lash: {session['patient']['full_name']} uchun kamerada qidirilmoqda", flush=True)
+
+    def _link_exclude(self, pid):
+        """Nomzod xodim yoki BOSHQA bemor bo'lsa — bog'lanmaydi."""
+        def exclude(tid, emb):
+            if store.match_staff(emb)[0]:
+                return True
+            other, _, _ = patients.match_patient(emb)
+            return other is not None and other != pid
+        return exclude
+
+    def _process_link_sessions(self, now):
+        if self._frame_no % 50 == 0:
+            self.archive.prune(now)
+        with self._link_lock:
+            sessions = list(self._link_sessions)
+        for s in sessions:
+            if now < s["next_try"]:
+                continue
+            s["next_try"] = now + self.LINK_EVERY
+            pid = s["patient_id"]
+            cands = self.archive.candidates(s["started"] - camera_link.BEFORE, now)
+            res = camera_link.choose(s["selfie"], cands, exclude=self._link_exclude(pid))
+            timeout = now > s["finished"] + camera_link.LINK_WAIT
+            if res["status"] != "linked" and not timeout:
+                continue                       # bemor hali kameraga yuzini ko'rsatmagan bo'lishi mumkin — kutamiz
+            if res["status"] == "linked":
+                patients.enroll_face(pid, res["emb"])
+                self._who.pop(res["tid"], None)          # videodagi yozuv darhol yangilansin
+            name = s["patient"]["full_name"]
+            print(f"Kamera bog'lash: {name} -> {res['status']} (o'xshashlik {res['score']:.2f},"
+                  f" ikkinchi nomzod {res['second']:.2f}, nomzodlar {len(cands)})", flush=True)
+            if isinstance(bot, registry_client.RemoteBot):
+                bot.report_link(s["id"], res["status"], res["score"])
+            with self._link_lock:
+                self._link_sessions = [x for x in self._link_sessions if x["id"] != s["id"]]
+
+    def _claim_patient(self, tid, pid, score):
+        """Bitta bemor bir vaqtda faqat BITTA odamga beriladi: kadrda ikki kishi bir bemorga o'xshasa,
+        o'xshashligi yuqorirog'i oladi. Oldingi egasi hozir ko'rinmayotgan bo'lsa — yangisiga o'tadi."""
+        now = time.time()
+        owner = self._patient_owner.get(pid)
+        if owner and owner[0] != tid:
+            if now - self._seen.get(owner[0], -1e9) < self.OWNER_HOLD and owner[1] >= score:
+                return False
+            self._who.pop(owner[0], None)          # eski egasining yozuvi qayta hisoblansin (ismsiz qoladi)
+            self._anchors.pop(owner[0], None)
+        self._patient_owner[pid] = (tid, score)
+        self._anchors[tid] = pid                   # shu trekdan bemorning boshqa burchaklari o'rganiladi
+        return True
+
+    # ---------------------------------------------------------------- burchaklarni o'rganish
+    LEARN_TRY_EVERY = 0.5    # bitta trekdan shuncha soniyada bir namuna sinab ko'riladi (CPU)
+    LEARN_ADD_EVERY = 5.0    # bitta bemorga shuncha soniyada bittadan ko'p namuna qo'shilmaydi
+
+    def _learn_targets(self, now):
+        """Hozir namuna olinadigan langar treklar."""
+        return {tid for tid, pid in self._anchors.items()
+                if now >= self._learn_next.get(tid, -1e9)
+                and now - self._learn_added.get(pid, -1e9) >= self.LEARN_ADD_EVERY}
+
+    @staticmethod
+    def _isolated(box, others):
+        """Atrofida boshqa odam yo'qmi: ramka har tomonga yarim eniga kengaytirilganda boshqa ramka tegmasin.
+        Odamlar kesishgan paytda kuzatuvchi raqamlarni almashtirib yuborishi mumkin — bunday namuna olinmaydi."""
+        x1, y1, x2, y2 = box
+        m = (x2 - x1) * 0.5
+        return all(o[2] < x1 - m or o[0] > x2 + m or o[3] < y1 or o[1] > y2 for o in others)
+
+    def _learn_templates(self, people, now):
+        """people: [(tid, x1, y1, x2, y2)] — shu kadrdagi barcha odamlar."""
+        samples = self.faces.take_learn()
+        for tid in list(self._learn_next):
+            if tid not in self._anchors:
+                self._learn_next.pop(tid, None)
+        for tid, embs in samples.items():
+            pid = self._anchors.get(tid)
+            if pid is None or not embs:
+                continue
+            self._learn_next[tid] = now + self.LEARN_TRY_EVERY
+            box = next((p[1:] for p in people if p[0] == tid), None)
+            if box is None or not self._isolated(box, [p[1:] for p in people if p[0] != tid]):
+                continue
+            for emb in embs:
+                res = patients.add_template(pid, emb)
+                if res == "added":
+                    self._learn_added[pid] = now
+                    print(f"Yangi burchak o'rganildi: bemor #{pid} (namunalar: {patients.template_count(pid)})",
+                          flush=True)
+                    break
+                if res in ("too_different", "other_patient"):
+                    # trek boshqa odamga o'tgan bo'lishi mumkin — bu trekdan o'rganishni to'xtatamiz
+                    self._anchors.pop(tid, None)
+                    break
+
+    def _assign_visitor(self, tid, eid, direction):
+        """Xodim ham, bemor ham bo'lmagan odam — bugungi anonim tashrifchi. Bitta hodisaga bir marta."""
         emb = self.faces.embedding(tid)
         if emb is None:
-            return None, None, None
-        staff_id, _ = store.match_staff(emb)
-        if staff_id:
-            return staff_id, None, None
-        patient_id, _, _ = patients.match_patient(emb)
-        confirmed = self._patient_confirm.check(tid, patient_id)
-        if confirmed:
-            return None, None, confirmed
+            return
         visitor_id, _ = store.match_visitor(emb, self.faces.gender(tid), create=(direction == "in"))
-        return None, visitor_id, None
+        if visitor_id:
+            store.update_event(eid, visitor_id=visitor_id)
 
     def _label(self, tid):
         """(ko'rsatiladigan nom, turi) qaytaradi. Turi: 'staff' | 'high' | 'medium' | None."""
-        n = self.faces.samples(tid)
+        n = self.faces.samples(tid) + self.faces.side_samples(tid)
         cached = self._who.get(tid)
         if cached is None or n - cached[0] >= 3:
             name, kind = None, None
             emb = self.faces.embedding(tid)
-            if emb is not None:
-                staff_name = store.match_staff(emb)[1]
-                if staff_name:
-                    name, kind = staff_name, "staff"
-                else:
-                    pid, pname, score = patients.match_patient(emb)
-                    if self._patient_confirm.check(tid, pid):
-                        percent, tier = patients.confidence_tier(score)
-                        name, kind = f"{pname} ({percent}%)", tier
+            staff_name = store.match_staff(emb)[1] if emb is not None else None
+            if staff_name:
+                name, kind = staff_name, "staff"
+            else:
+                pid, pname, score = self._match_patient(tid)
+                if self._patient_confirm.check(tid, pid) and self._claim_patient(tid, pid, score):
+                    percent, tier = patients.confidence_tier(score)
+                    name, kind = f"{pname} ({percent}%)", tier
             cached = self._who[tid] = (n, name, kind)
         return cached[1], cached[2]
 
@@ -441,17 +582,16 @@ class PeopleCounter(threading.Thread):
 
     def _count(self, tid, direction, now):
         g = self.faces.gender(tid)
-        staff_id, visitor_id, patient_id = self._identify(tid, direction)
-        eid = store.record_event(direction, tid, g, visitor_id, staff_id, patient_id)
+        staff_id, patient_id, _ = self._identify(tid)
+        eid = store.record_event(direction, tid, g, None, staff_id, patient_id)
         if patient_id:
             (patients.open_visit if direction == "in" else patients.close_visit)(patient_id)
-        # Tashrifchi (visitor_id) hali YAKUNIY shaxs emas: bemor moslik hali tasdiqlanmagan bo'lishi mumkin
-        # (ketma-ket 2 marta kerak — PATIENT_CONFIRM). Shuning uchun faqat xodim/bemor "yakuniy" hisoblanadi,
-        # aks holda LATE oynasi ichida qayta tekshirib, keyin bemorga yangilanadi (_resolve_pending).
+        # Eshik kameradan uzoq: u yerda yuz kichik va ko'pincha hali yig'ilmagan bo'ladi. Shuning uchun shaxs
+        # odam kadrda ko'rinib turgan butun vaqt (LATE_ID gacha) aniqlanib boriladi — _resolve_pending.
         id_done = staff_id is not None or patient_id is not None
         if g is None or not id_done:
-            self._pending[tid] = {"eid": eid, "dir": direction, "until": now + self.LATE,
-                                  "g": g is not None, "id": id_done}
+            self._pending[tid] = {"eid": eid, "dir": direction, "until": now + self.LATE_ID,
+                                  "g": g is not None, "id": id_done, "tries": 0}
         return eid
 
     def _apply(self, d, now, test):
@@ -482,22 +622,31 @@ class PeopleCounter(threading.Thread):
                     store.update_event(p["eid"], gender=g)
                     p["g"] = True
             if not p["id"]:
-                # visitor_id e'tiborga olinmaydi: u allaqachon birinchi yozuvda saqlangan (agar bo'lsa);
-                # bu yerda faqat xodim/bemor sifatida "yakuniy" tasdiqlanishini kutamiz.
-                staff_id, _, patient_id = self._identify(tid, p["dir"])
+                staff_id, patient_id, has_face = self._identify(tid)
                 if staff_id or patient_id:
                     store.update_event(p["eid"], staff_id=staff_id, patient_id=patient_id)
                     if patient_id:
                         (patients.open_visit if p["dir"] == "in" else patients.close_visit)(patient_id)
                     p["id"] = True
-            if (p["g"] and p["id"]) or now > p["until"]:
+                elif has_face:
+                    # Yuz bor, lekin xodim/bemor emas. Bemor tasdig'i bir necha kadr talab qiladi —
+                    # shuncha urinishdan keyin ham topilmasa, bir marta anonim tashrifchi sifatida yozamiz.
+                    p["tries"] += 1
+                    if p["tries"] > self.ID_TRIES:
+                        self._assign_visitor(tid, p["eid"], p["dir"])
+                        p["id"] = True
+            gone = tid not in self._seen
+            if (p["g"] and p["id"]) or now > p["until"] or gone:
                 self._pending.pop(tid, None)
 
     # ---------------------------------------------------------------- kadr
     def _process(self, frame, model, s):
+        # Odamni topish/kuzatish kichraytirilgan kadrda (tezlik), yuz esa ASL kadrdan (aniqlik):
+        # kameraning 4K asosiy oqimida yuz 1280 kadrdagidan 3 barobar katta — tanish shunga bog'liq.
+        full, scale = frame, 1.0
         if frame.shape[1] > MAX_WIDTH:
-            k = MAX_WIDTH / frame.shape[1]
-            frame = cv2.resize(frame, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+            scale = frame.shape[1] / MAX_WIDTH
+            frame = cv2.resize(frame, None, fx=1 / scale, fy=1 / scale, interpolation=cv2.INTER_AREA)
         h, w = frame.shape[:2]
         now = time.time()
 
@@ -534,9 +683,17 @@ class PeopleCounter(threading.Thread):
         if self._checkin is None and self._frame_no % self.QR_SCAN_EVERY == 0:
             self._scan_checkin_qr(frame, now)
 
-        for fx, fy, fw, fh in self.faces.update(frame, [(t, *b) for t, b in zip(ids, xyxy)]):
+        people = [(t, *(v * scale for v in b)) for t, b in zip(ids, xyxy)]
+        for fx, fy, fw, fh in self.faces.update(full, people, learn=self._learn_targets(now)):
+            fx, fy, fw, fh = (int(v / scale) for v in (fx, fy, fw, fh))
             cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (255, 255, 255), 1)
+        self._learn_templates(people, now)
         self._resolve_pending(now)
+        for tid in ids:
+            if tid is not None:
+                n = self.faces.samples(tid)
+                self.archive.seen(tid, now, self.faces.embedding(tid) if n >= camera_link.MIN_SAMPLES else None, n)
+        self._process_link_sessions(now)
         if self._checkin is not None:
             self._handle_checkin(ids, now)
 
@@ -587,7 +744,7 @@ class PeopleCounter(threading.Thread):
             self._finalize_path(tid, s, bool(test), now)
 
         for tid in [t for t, ts in self._seen.items() if now - ts > self.LOST_AFTER]:
-            for d in (self._seen, self._who, self._conf, self._flash):
+            for d in (self._seen, self._who, self._conf, self._flash, self._anchors, self._learn_next):
                 d.pop(tid, None)
             self._patient_confirm.forget(tid)
             self.faces.forget(tid)
@@ -897,6 +1054,8 @@ def main():
     counter = PeopleCounter(settings)
     counter.start()
     bot = registry_client.RemoteBot() if registry_client.enabled() else TelegramBot()
+    if isinstance(bot, registry_client.RemoteBot):
+        bot.on_link_session = counter.add_link_session
     bot.start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True

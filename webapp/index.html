@@ -142,7 +142,9 @@
       <div class="row"><span>Ism</span><span id="d-name"></span></div>
       <div class="row"><span>Telefon</span><span id="d-phone"></span></div>
       <div class="row"><span>Yuz</span><span id="d-face"></span></div>
+      <div class="row"><span>Klinika kamerasi</span><span id="d-cam"></span></div>
     </div>
+    <p class="hint" id="d-cam-hint"></p>
     <button id="done-close">Yopish</button>
     <button class="ghost" id="done-reface">Yuzni qayta olish</button>
   </section>
@@ -211,6 +213,32 @@ window.onerror = function (msg) {
     $("d-name").textContent = profile.full_name || "";
     $("d-phone").textContent = profile.phone || "";
     $("d-face").textContent = profile.has_face ? "Qo'shilgan ✓" : "Yo'q";
+    const cam = CAM_TEXT[profile.camera_link] || CAM_TEXT.none;
+    $("d-cam").textContent = cam[0];
+    $("d-cam-hint").textContent = cam[1];
+    if (profile.camera_link === "pending") pollCamera();
+  }
+
+  // Yuz qo'shilgach, reception kamerasi bemorni topib bog'laydi (bir necha soniya) — holatni kuzatib turamiz.
+  const CAM_TEXT = {
+    pending: ["Bog'lanmoqda…", "Bir necha soniya reception kamerasi tomonga qarab turing."],
+    linked: ["Bog'landi ✓", "Kamera sizni klinikaga kirganingizda avtomatik taniydi."],
+    ambiguous: ["Aniqlanmadi", "Atrofda boshqa odamlar bor edi. Klinikada «📱 QR kodim» tugmasi orqali QR'ni kameraga ko'rsating."],
+    low: ["Aniqlanmadi", "Kamera yuzingizni aniq ko'rmadi. «📱 QR kodim» orqali QR'ni kameraga ko'rsating."],
+    none: ["Hali yo'q", "Klinikaga kelganingizda «📱 QR kodim» tugmasini bosib, QR'ni kameraga ko'rsating."],
+    expired: ["Hali yo'q", "Klinikaga kelganingizda «📱 QR kodim» tugmasini bosib, QR'ni kameraga ko'rsating."],
+  };
+  let camPolling = false;
+  async function pollCamera() {
+    if (camPolling) return;
+    camPolling = true;
+    for (let i = 0; i < 60 && profile.camera_link === "pending"; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      try { profile = await api("/webapp/me"); } catch (e) { continue; }
+    }
+    // camPolling true qoladi: vaqt tugasa ham qayta-qayta so'ramaymiz (yangi yuz yuborilganda qayta yoqiladi)
+    if (profile.camera_link === "linked") haptic("success");
+    fillDone();
   }
 
   async function boot() {
@@ -439,6 +467,7 @@ window.onerror = function (msg) {
       const res = await api("/webapp/face", { front: st.front, poses: st.poses });
       if (my !== run) return;
       profile = res;
+      camPolling = false;          // yangi sessiya — kamera bilan bog'lanishni qaytadan kuzatamiz
       haptic("success");
       fillDone();
       show("done");

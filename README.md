@@ -372,8 +372,8 @@ Bu bo'lim bemorga doimiy shaxs (ism-familiya) berib, kamerada endi "Tashrifchi #
 ### Ishonch darajalari
 
 Yuzni tanish 100% aniq emas — shu sababli har doim foiz bilan ko'rsatiladi:
-- **Yuqori** — `.env`'dagi `PATIENT_HIGH_CONFIDENCE` dan yuqori (standart **0.55**);
-- **O'rta** — `PATIENT_MATCH_THRESHOLD` dan yuqori, lekin yuqori chegaradan past (standart **0.38**);
+- **Yuqori** — `.env`'dagi `PATIENT_HIGH_CONFIDENCE` dan yuqori (standart **0.90**);
+- **O'rta** — `PATIENT_MATCH_THRESHOLD` dan yuqori, lekin yuqori chegaradan past (standart **0.80**);
 - Bulardan past bo'lsa — "Noma'lum" deb qoladi, bemor sifatida hisoblanmaydi (odatdagi anonim tashrifchi sifatida sanaladi, hech kim sanashdan tushmaydi).
 
 Bu ikki chegara **hardcode qilinmagan** — haqiqiy kamera bilan bir necha kun sinab, kerak bo'lsa `.env` faylida sozlang.
@@ -455,3 +455,26 @@ Bemor klinikaga kelmasdan, telefonidan ro'yxatdan o'tadi. Bot: **@Klinikamehmoni
 Yangi fayllar: [webapp/index.html](webapp/index.html) (web app), [face_enroll.py](face_enroll.py) (selfidan yuz izi), [webapp_auth.py](webapp_auth.py) (Telegram imzosini tekshirish), [tests/test_webapp.py](tests/test_webapp.py).
 
 VPS'ga yangilash: `face_enroll.py webapp_auth.py` va `webapp/` papkasini ham ko'chiring, `models/` ga `face_detection_yunet_2023mar.onnx` va `face_recognition_sface_2021dec.onnx` ni qo'ying. VPS `.env` da `WEBAPP_URL=https://.../app/` bo'lsin.
+
+---
+
+## 14. Reception'da avtomatik bog'lash: web app selfisi → klinika kamerasi
+
+**Muammo.** Telefon selfisi va klinika kamerasidagi tasvir bir-biridan juda farq qiladi: masofa, burchak, obyektiv va yorug'lik boshqa. O'lchovlarda bir odamning selfisi bilan kameradagi tasviri o'xshashligi 30–76% chiqdi. 80% chegarada faqat selfi bilan tanish ishonchsiz.
+
+**Yechim.** Bemor reception'da web app orqali yuzini ro'yxatdan o'tkazayotganda kamera ham uni ko'rib turadi. Shu vaqt ichida kamera ko'rgan odamlardan selfiga eng o'xshashi topiladi va **kameraning o'z izi** bemorga yoziladi. Keyingi safar kamera bemorni o'z tasviri bilan solishtiradi, shuning uchun o'xshashlik ancha yuqori chiqadi.
+
+1. VPS yuz qadamining boshlanish va tugash vaqtini (epoch) `camera_link_sessions` jadvaliga yozadi.
+2. Noutbuk oxirgi 5 daqiqada kadrda ko'ringan treklarning yuz izini va vaqtini xotirada saqlaydi (`camera_link.FaceArchive`). Har 3 soniyada kutilayotgan sessiyalarni so'raydi (`/camera-link/pending`).
+3. Sessiya vaqtida (boshlanishdan 15 s oldin → tugashdan 90 s keyin) ko'ringan odamlardan selfiga eng o'xshashi tanlanadi. Bog'lash uchun quyidagi shartlarning hammasi bajarilishi kerak:
+   - o'xshashlik `CAMERA_LINK_MIN` (0.40) dan yuqori;
+   - ikkinchi nomzoddan kamida `CAMERA_LINK_MARGIN` (0.10) oldinda;
+   - nomzod xodim emas va boshqa bemorga tegishli emas.
+4. Shartlar bajarilsa, kamera izi bemorga yoziladi (faqat noutbukda, VPS'ga chiqmaydi). Bot "Klinika kamerasi ham sizni tanidi" deb xabar beradi, web app'da "Klinika kamerasi: Bog'landi ✓" ko'rinadi.
+5. Topilmasa (boshqa odamlar bilan aralashsa, yuz ko'rinmasa yoki bemor kadrda bo'lmasa), bemorga **«📱 QR kodim»** orqali bog'lanish taklif qilinadi.
+
+Konsolda har bir natija yoziladi: `Kamera bog'lash: Ism -> linked (o'xshashlik 0.55, ikkinchi nomzod 0.10, nomzodlar 2)`. Chegaralarni shu raqamlarga qarab `.env` da sozlang.
+
+**Shart:** reception kamera ko'rish maydonida bo'lishi kerak. Bemor telefonga qarab turganda ham yuzi kameraga qisman ko'rinsin.
+
+**Kamera oqimi.** Dastur kameraning asosiy oqimini (`Channels/101`, 2688×1520, 12 kadr/s) oladi. Odamni topish kichraytirilgan kadrda bajariladi, yuz esa asl kadrdan kesib olinadi: 720p oqimga nisbatan yuz 2 barobardan ko'proq katta bo'ladi. Kameraning eski sozlamasi `data/camera-channel101.backup.xml` faylida saqlangan.

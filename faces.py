@@ -13,6 +13,7 @@ class FaceAnalyzer:
     MAX_SAMPLES = 20  # bir odamdan shuncha namunadan keyin to'xtaymiz
     MIN_SAMPLES = 3   # qaror uchun kamida shuncha namuna
     DECIDE = 0.7      # jins: o'rtacha ehtimol shundan yuqori bo'lsa qaror
+    LEARN_MIN_FACE = 60  # burchak namunasi uchun yuz kamida shuncha piksel (kichik yuzdan iz sifatsiz)
 
     def __init__(self):
         self.detector = cv2.FaceDetectorYN.create(
@@ -22,6 +23,7 @@ class FaceAnalyzer:
         self.tracks = {}   # track_id -> {"m": erkak*og'irlik, "w": og'irlik, "n": soni, "emb": yig'indi}
         self.latest = (0.0, [])  # (vaqt, [(yuz maydoni, yuz izi)]) — xodim qo'shish uchun
         self.capturing = False   # xodim qo'shilayotganda barcha yuzlardan iz olamiz
+        self.learn_samples = {}  # tid -> [iz]: tanilgan bemorning boshqa burchakdagi yuzlari (take_learn)
 
     # ---------------------------------------------------------------- yordamchi
     @staticmethod
@@ -77,20 +79,54 @@ class FaceAnalyzer:
         return found
 
     # ---------------------------------------------------------------- asosiy
-    def update(self, frame, people):
-        """people: [(track_id, x1, y1, x2, y2)]. Yuz ramkalarini qaytaradi."""
+    @classmethod
+    def _usable_angle(cls, f):
+        """Yon tomonga burilgan, lekin hali yaroqli yuz (to'liq profil emas): o'rganish uchun."""
+        fw = f[2]
+        eye = abs(f[6] - f[4])
+        return min(f[2], f[3]) >= cls.LEARN_MIN_FACE and f[14] >= 0.9 and eye >= 0.12 * fw
+
+    def take_learn(self):
+        """Langar qilingan treklardan yig'ilgan burchak namunalari {tid: [iz]}; olingach tozalanadi."""
+        out, self.learn_samples = self.learn_samples, {}
+        return out
+
+    def update(self, frame, people, learn=()):
+        """people: [(track_id, x1, y1, x2, y2)]. Yuz ramkalarini qaytaradi.
+        learn — tanilgan bemor treklari: ularning yon tomondan ko'ringan yuzlari ham namuna sifatida
+        `learn_samples` ga yig'iladi (odatdagi yig'indiga qo'shilmaydi — u faqat to'g'ri yuzlardan)."""
+        learn = set(learn)
         need = [p for p in people if p[0] is not None
-                and self.tracks.get(p[0], {}).get("n", 0) < self.MAX_SAMPLES]
+                and (self.tracks.get(p[0], {}).get("n", 0) < self.MAX_SAMPLES or p[0] in learn)]
         faces = self._detect_heads(frame, people if self.capturing else need)
         drawn, latest = [], []
         if faces:
             for f in faces:
                 fx, fy, fw, fh = (int(v) for v in f[:4])
-                if min(fw, fh) < self.MIN_FACE or not self._frontal(f):
+                if min(fw, fh) < self.MIN_FACE:
                     continue
                 cx, cy = fx + fw / 2, fy + fh / 2
                 owner = next((p for p in need if p[1] <= cx <= p[3]
                               and p[2] <= cy <= p[2] + (p[4] - p[2]) * 0.5), None)
+                learning = owner is not None and owner[0] in learn
+                if not self._frontal(f):
+                    # Yon tomonga qaragan yuz: odatdagi izga aralashtirilmaydi, alohida "yon iz"ga yig'iladi —
+                    # bemorning o'rganilgan yon namunalari bilan solishtirish uchun (side_embedding).
+                    if owner is None or not self._usable_angle(f):
+                        continue
+                    t = self.tracks.setdefault(owner[0], self._new_track())
+                    if t["sn"] >= self.MAX_SAMPLES and not learning:
+                        continue
+                    drawn.append((fx, fy, fw, fh))
+                    emb = self._embedding(frame, f)
+                    if t["sn"] < self.MAX_SAMPLES:
+                        t["side"] += emb
+                        t["sn"] += 1
+                    if learning:
+                        samples = self.learn_samples.setdefault(owner[0], [])
+                        if len(samples) < 5:
+                            samples.append(emb)
+                    continue
                 drawn.append((fx, fy, fw, fh))
                 if owner is None and not self.capturing:
                     continue
@@ -98,9 +134,14 @@ class FaceAnalyzer:
                 latest.append((fw * fh, emb))
                 if owner is None:
                     continue
+                if learning:
+                    samples = self.learn_samples.setdefault(owner[0], [])
+                    if len(samples) < 5:
+                        samples.append(emb)
+                if self.tracks.get(owner[0], {}).get("n", 0) >= self.MAX_SAMPLES:
+                    continue        # izi allaqachon to'la — faqat o'rganish uchun kuzatilyapti
                 weight = float(f[14]) * min(fw, 120) / 120
-                t = self.tracks.setdefault(owner[0], {"m": 0.0, "w": 0.0, "n": 0,
-                                                      "emb": np.zeros(128, np.float32)})
+                t = self.tracks.setdefault(owner[0], self._new_track())
                 t["m"] += self._male_prob(frame, f) * weight
                 t["w"] += weight
                 t["n"] += 1
@@ -108,8 +149,24 @@ class FaceAnalyzer:
         self.latest = (time.time(), latest)
         return drawn
 
+    @staticmethod
+    def _new_track():
+        return {"m": 0.0, "w": 0.0, "n": 0, "emb": np.zeros(128, np.float32),
+                "sn": 0, "side": np.zeros(128, np.float32)}
+
     def samples(self, tid):
         return self.tracks.get(tid, {}).get("n", 0)
+
+    def side_samples(self, tid):
+        return self.tracks.get(tid, {}).get("sn", 0)
+
+    def side_embedding(self, tid):
+        """Yon tomondan ko'ringan yuzlarning o'rtacha izi (kamida MIN_SAMPLES namuna bo'lsa)."""
+        t = self.tracks.get(tid)
+        if not t or t.get("sn", 0) < self.MIN_SAMPLES:
+            return None
+        v = t["side"]
+        return (v / (np.linalg.norm(v) + 1e-9)).astype(np.float32)
 
     def gender(self, tid):
         t = self.tracks.get(tid)
@@ -127,6 +184,8 @@ class FaceAnalyzer:
 
     def forget(self, tid):
         self.tracks.pop(tid, None)
+        self.learn_samples.pop(tid, None)
 
     def reset(self):
         self.tracks.clear()
+        self.learn_samples.clear()

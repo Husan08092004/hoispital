@@ -25,6 +25,7 @@ envfile.load()
 URL = os.environ.get("REGISTRY_URL", "").strip().rstrip("/")
 SECRET = os.environ.get("REGISTRY_SECRET", "").strip()
 SYNC_INTERVAL = int(os.environ.get("REGISTRY_SYNC_INTERVAL", "10"))
+LINK_POLL = 3    # kamera bilan bog'lash sessiyalari shuncha soniyada bir so'raladi
 NET_ERRORS = (urllib.error.URLError, OSError, TimeoutError, ValueError)
 
 
@@ -40,6 +41,8 @@ class RemoteBot(threading.Thread):
         self.link = None
         self.qr_png = None
         self._since = None
+        self._link_seen = set()
+        self.on_link_session = None   # app.py ulaydi: counter.add_link_session
 
     # ---------------------------------------------------------------- HTTP
     def _req(self, method, path, payload=None, timeout=10, raw=False):
@@ -107,14 +110,41 @@ class RemoteBot(threading.Thread):
             self.qr_png = self._req("GET", "/bot/qr.png", raw=True)
             self.ok = True
 
+    # ---------------------------------------------------------------- kamera bilan bog'lash (camera_link.py)
+    def poll_link_sessions(self):
+        """Web app'da yuzini endi ro'yxatdan o'tkazgan bemorlar — kamerada qidirish uchun on_link_session'ga."""
+        for s in self._req("GET", "/camera-link/pending", timeout=5):
+            if s["id"] in self._link_seen:
+                continue
+            self._link_seen.add(s["id"])
+            patients.upsert_from_registry(s["patient"])
+            if self.on_link_session:
+                self.on_link_session(s)
+
+    def report_link(self, session_id, status, score):
+        """Natijani VPS'ga (u bemorga Telegram xabar yuboradi). Kamera ipini to'xtatmaslik uchun alohida ipda."""
+        def send():
+            for _ in range(5):
+                try:
+                    self._req("POST", "/camera-link/result", {"id": session_id, "status": status, "score": score})
+                    return
+                except NET_ERRORS as e:
+                    print(f"Kamera bog'lash natijasi VPS'ga yuborilmadi: {e}. Qayta urinaman.", flush=True)
+                    time.sleep(5)
+        threading.Thread(target=send, daemon=True).start()
+
     def run(self):
         print(f"Registry rejimi: bot VPS'da ({URL})", flush=True)
         reported = False
+        last_sync = 0.0
         while True:
             try:
                 if not self.ok:
                     self._refresh_bot()
-                self.sync()
+                self.poll_link_sessions()               # tez-tez: bemor reception'da turgan paytda topish kerak
+                if time.time() - last_sync >= SYNC_INTERVAL:
+                    self.sync()
+                    last_sync = time.time()
                 if reported:
                     print("VPS bilan aloqa tiklandi.", flush=True)
                 reported = False
@@ -122,4 +152,4 @@ class RemoteBot(threading.Thread):
                 if not reported:
                     print(f"VPS bilan aloqa yo'q: {e}. Qayta urinib turaman.", flush=True)
                 reported = True
-            time.sleep(SYNC_INTERVAL)
+            time.sleep(LINK_POLL)

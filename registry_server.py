@@ -47,8 +47,20 @@ STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "application/javascr
 POSE_INTERVAL = 0.15                   # /webapp/pose: bir foydalanuvchidan shundan tez-tez kelsa — o'tkazib yuboriladi
 MAX_POSE_BODY = 400 * 1024
 
+SESSION_GAP = 120                      # pose so'rovlari orasida shuncha uzilish bo'lsa — yangi yuz sessiyasi
+LINK_MESSAGES = {
+    "linked": "📷 Klinika kamerasi ham sizni tanidi. Endi klinikaga kirganingizda avtomatik taniladi.",
+    "ambiguous": "📷 Reception'da bir nechta odam bor edi, kamera sizni aniq ajrata olmadi. "
+                 "Klinikada «📱 QR kodim» tugmasini bosib, QR'ni kameraga ko'rsating — yuzingiz bog'lanadi.",
+    "low": "📷 Klinika kamerasi yuzingizni aniq ko'ra olmadi. Klinikada «📱 QR kodim» tugmasini bosib, "
+           "QR'ni kameraga ko'rsating va 2-3 soniya kameraga qarab turing.",
+    "none": "📷 Klinika kamerasi sizni ko'rmadi. Klinikaga kelganingizda «📱 QR kodim» tugmasini bosib, "
+            "QR'ni kameraga ko'rsating — yuzingiz kameraga bog'lanadi.",
+}
+
 _face_last = {}
 _pose_last = {}
+_session_start = {}
 _face_last_lock = threading.Lock()
 
 
@@ -101,6 +113,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/patients":
             since = parse_qs(url.query).get("since", [None])[0]
             return self._json(patients.changed_since(since))
+        if url.path == "/camera-link/pending":
+            return self._json(patients.pending_link_sessions(time.time()))
         if url.path == "/bot/status":
             return self._json(bot.status())
         if url.path == "/bot/qr.png":
@@ -153,7 +167,10 @@ class Handler(BaseHTTPRequestHandler):
             with _face_last_lock:   # har ~0.3 s keladi; tezroq yuborilsa — 1 CPU'ni himoya
                 if time.time() - _pose_last.get(tg_id, 0) < POSE_INTERVAL:
                     return self._json({"busy": True})
-                _pose_last[tg_id] = time.time()
+                now = time.time()
+                if now - _pose_last.get(tg_id, 0) > SESSION_GAP:
+                    _session_start[tg_id] = now   # yuz qadamining boshlanishi — kamera shu paytdan qidiradi
+                _pose_last[tg_id] = now
             return self._json(face_enroll.pose_of(_b64_image(body.get("image"))))
         if path == "/webapp/face":
             p = patients.by_telegram_id(tg_id)
@@ -169,6 +186,9 @@ class Handler(BaseHTTPRequestHandler):
             front = [_b64_image(x) for x in (body.get("front") or [])]
             emb, used = face_enroll.embedding_guided(front, {str(d): _b64_image(x) for d, x in poses.items()})
             patients.set_selfie(p["id"], emb)
+            now = time.time()
+            # Shu vaqt oralig'ida klinika kamerasi bemorni topib, kamera izini bog'laydi (noutbuk, camera_link.py)
+            patients.create_link_session(p["id"], _session_start.pop(tg_id, now - 60), now)
             if bot and hasattr(bot, "registered"):
                 bot.registered(tg_id, p["full_name"])
             return self._json({**_profile(tg_id, user), "frames": used})
@@ -198,6 +218,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"sent": True})
             if path == "/patients/delete":
                 return self._json({"deleted": patients.delete_patient(int(body.get("id", 0)))})
+            if path == "/camera-link/result":
+                status = str(body.get("status", ""))
+                score = body.get("score")
+                tg = patients.set_link_result(int(body.get("id", 0)), status,
+                                              float(score) if score is not None else None)
+                if tg and bot:
+                    bot.notify(tg, LINK_MESSAGES[status])
+                return self._json({"ok": tg is not None})
             self._json({"error": "Topilmadi"}, 404)
         except (ValueError, TypeError, json.JSONDecodeError) as e:
             self._json({"error": str(e)}, 400)
@@ -212,6 +240,8 @@ def _profile(tg_id, user):
             x for x in (user.get("first_name"), user.get("last_name")) if x),
         "phone": patients._mask_phone(phone) if phone else None,
         "has_face": bool(p and (p.get("selfie_embedding") or p.get("embedding"))),
+        # klinika kamerasi bilan bog'lanish: pending | linked | ambiguous | low | none | expired | None
+        "camera_link": patients.link_status(p["id"]) if p else None,
     }
 
 

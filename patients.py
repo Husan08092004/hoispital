@@ -15,8 +15,8 @@ from store import _db, _lock, _vec, now_ts, today  # noqa: F401 — bazaviy naqs
 
 envfile.load()
 # Chegaralar konfiguratsiyadan (.env) olinadi, hardcode qilinmagan.
-MATCH_THRESHOLD = float(os.environ.get("PATIENT_MATCH_THRESHOLD", "0.38"))
-HIGH_CONFIDENCE = float(os.environ.get("PATIENT_HIGH_CONFIDENCE", "0.55"))
+MATCH_THRESHOLD = float(os.environ.get("PATIENT_MATCH_THRESHOLD", "0.80"))
+HIGH_CONFIDENCE = float(os.environ.get("PATIENT_HIGH_CONFIDENCE", "0.90"))
 
 _visit_lock = threading.Lock()   # faqat ushbu modul ichidagi tashrif holatini himoya qiladi
 
@@ -41,6 +41,66 @@ def init():
         con.execute(
             "CREATE TABLE IF NOT EXISTS telegram_contacts (telegram_user_id INTEGER PRIMARY KEY,"
             " phone TEXT NOT NULL, ts TEXT NOT NULL)")
+        # Web app'dagi yuz ro'yxatga olish sessiyasi: shu vaqt ichida klinika kamerasi bemorni topib,
+        # kamera izini bog'lashi kerak (camera_link.py). Vaqtlar — epoch soniya (vaqt mintaqasidan qat'i nazar).
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS camera_link_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " patient_id INTEGER NOT NULL, started REAL NOT NULL, finished REAL NOT NULL,"
+            " status TEXT NOT NULL CHECK (status IN ('pending','linked','ambiguous','low','none','expired')),"
+            " score REAL, updated TEXT NOT NULL)")
+        # Tanilgan bemor trekidan o'rganilgan qo'shimcha burchak namunalari (faqat noutbukda, VPS'ga chiqmaydi).
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS patient_templates (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " patient_id INTEGER NOT NULL, embedding BLOB NOT NULL, created TEXT NOT NULL)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_templates_patient ON patient_templates(patient_id)")
+
+
+LINK_PENDING_MAX_AGE = 600   # shundan eski kutilayotgan sessiya endi bog'lanmaydi (bemor ketib qolgan)
+
+
+def create_link_session(patient_id, started, finished):
+    """Yangi sessiya; shu bemorning eski kutilayotgan sessiyalari bekor qilinadi."""
+    with _lock, _db() as con:
+        con.execute("UPDATE camera_link_sessions SET status='expired', updated=? WHERE patient_id=? AND status='pending'",
+                    (now_ts(), patient_id))
+        cur = con.execute(
+            "INSERT INTO camera_link_sessions(patient_id, started, finished, status, updated) VALUES (?,?,?,?,?)",
+            (patient_id, float(started), float(finished), "pending", now_ts()))
+        return cur.lastrowid
+
+
+def pending_link_sessions(now):
+    """Noutbuk uchun: kutilayotgan sessiyalar va ularning bemori (selfi izi bilan)."""
+    with _lock, _db() as con:
+        con.execute("UPDATE camera_link_sessions SET status='expired', updated=? WHERE status='pending' AND finished<?",
+                    (now_ts(), now - LINK_PENDING_MAX_AGE))
+        rows = [dict(r) for r in con.execute(
+            "SELECT id, patient_id, started, finished FROM camera_link_sessions WHERE status='pending' ORDER BY id")]
+    by_id = {p["id"]: p for p in changed_since()}
+    return [{**r, "patient": by_id[r["patient_id"]]} for r in rows if r["patient_id"] in by_id]
+
+
+def set_link_result(session_id, status, score=None):
+    """Natijani yozadi va bemorning telegram id'sini qaytaradi (xabar uchun). Faqat 'pending' o'zgaradi."""
+    if status not in ("linked", "ambiguous", "low", "none"):
+        raise ValueError("Noto'g'ri holat")
+    with _lock, _db() as con:
+        r = con.execute("SELECT c.patient_id, p.telegram_user_id FROM camera_link_sessions c"
+                        " JOIN patients p ON p.id=c.patient_id WHERE c.id=? AND c.status='pending'",
+                        (session_id,)).fetchone()
+        if not r:
+            return None
+        con.execute("UPDATE camera_link_sessions SET status=?, score=?, updated=? WHERE id=?",
+                    (status, score, now_ts(), session_id))
+        return r["telegram_user_id"]
+
+
+def link_status(patient_id):
+    """Bemorning oxirgi sessiyasi holati yoki None."""
+    with _lock, _db() as con:
+        r = con.execute("SELECT status FROM camera_link_sessions WHERE patient_id=? ORDER BY id DESC LIMIT 1",
+                        (patient_id,)).fetchone()
+        return r["status"] if r else None
 
 
 def patient_code(pid):
@@ -211,22 +271,74 @@ def enroll_face(patient_id, emb):
 def delete_patient(pid):
     with _lock, _db() as con:
         con.execute("DELETE FROM patient_visits WHERE patient_id=?", (pid,))
+        con.execute("DELETE FROM camera_link_sessions WHERE patient_id=?", (pid,))
+        con.execute("DELETE FROM patient_templates WHERE patient_id=?", (pid,))
         return con.execute("DELETE FROM patients WHERE id=?", (pid,)).rowcount
 
 
 # ------------------------------ yuzni tanish -------------------------------- #
+def _galleries(con):
+    """{patient_id: (full_name, [izlar])}: kamera izi, selfi izi va o'rganilgan burchak namunalari."""
+    out = {}
+    for r in con.execute("SELECT id, full_name, embedding, selfie_embedding FROM patients"):
+        out[r["id"]] = (r["full_name"], [_vec(r[c]) for c in ("embedding", "selfie_embedding") if r[c]])
+    for r in con.execute("SELECT patient_id, embedding FROM patient_templates"):
+        if r["patient_id"] in out:
+            out[r["patient_id"]][1].append(_vec(r["embedding"]))
+    return out
+
+
 def match_patient(emb):
-    """(patient_id, full_name, score) yoki (None, None, 0.0). Kunlar bo'yicha cheklanmagan — doimiy shaxs."""
+    """(patient_id, full_name, score) yoki (None, None, 0.0). Kunlar bo'yicha cheklanmagan — doimiy shaxs.
+    Bemorning barcha izlaridan (kamera, selfi, o'rganilgan burchaklar) eng yaqini olinadi; chegara o'zgarmaydi."""
     with _lock, _db() as con:
-        rows = con.execute("SELECT id, full_name, embedding, selfie_embedding FROM patients"
-                           " WHERE embedding IS NOT NULL OR selfie_embedding IS NOT NULL").fetchall()
-    best, score = None, MATCH_THRESHOLD
-    for r in rows:
-        # Ikkala izdan (klinika kamerasi va telefon selfisi) qaysi biri yaqinroq bo'lsa, o'sha olinadi.
-        s = max(float(np.dot(emb, _vec(r[col]))) for col in ("embedding", "selfie_embedding") if r[col])
+        galleries = _galleries(con)
+    best, name, score = None, None, MATCH_THRESHOLD
+    for pid, (full_name, vecs) in galleries.items():
+        if not vecs:
+            continue
+        s = max(float(np.dot(emb, v)) for v in vecs)
         if s > score:
-            best, score = r, s
-    return (best["id"], best["full_name"], score) if best else (None, None, 0.0)
+            best, name, score = pid, full_name, s
+    return (best, name, score) if best else (None, None, 0.0)
+
+
+# ------------------------------ burchak namunalarini o'rganish -------------- #
+TEMPLATE_MIN_SIM = 0.45     # yangi namuna bemorning mavjud izlariga kamida shuncha o'xshash (boshqa odam ~0.1)
+TEMPLATE_REDUNDANT = 0.90   # shundan o'xshash bo'lsa — yangi burchak emas, keraksiz
+TEMPLATE_OTHER_GAP = 0.15   # boshqa bemorga o'xshashligi o'zinikidan kamida shuncha past bo'lsin
+TEMPLATE_MAX = 12           # bitta bemorga ko'pi bilan shuncha namuna (eskisi almashadi)
+
+
+def add_template(patient_id, emb):
+    """Tanilgan bemor trekidan olingan yangi burchak (yon tomon, tepa...) namunasini qo'shadi.
+    Natija: "added" | "redundant" | "too_different" | "other_patient" | "unknown_patient"."""
+    emb = (emb / (np.linalg.norm(emb) + 1e-9)).astype(np.float32)
+    with _lock, _db() as con:
+        galleries = _galleries(con)
+        if patient_id not in galleries or not galleries[patient_id][1]:
+            return "unknown_patient"
+        own = max(float(np.dot(emb, v)) for v in galleries[patient_id][1])
+        if own < TEMPLATE_MIN_SIM:
+            return "too_different"            # kuzatuvchi boshqa odamga o'tib ketgan bo'lishi mumkin
+        if own >= TEMPLATE_REDUNDANT:
+            return "redundant"
+        other = max((float(np.dot(emb, v)) for pid, (_, vecs) in galleries.items() if pid != patient_id
+                     for v in vecs), default=0.0)
+        if other > own - TEMPLATE_OTHER_GAP:
+            return "other_patient"
+        n = con.execute("SELECT COUNT(*) FROM patient_templates WHERE patient_id=?", (patient_id,)).fetchone()[0]
+        if n >= TEMPLATE_MAX:
+            con.execute("DELETE FROM patient_templates WHERE id=(SELECT id FROM patient_templates"
+                        " WHERE patient_id=? ORDER BY id LIMIT 1)", (patient_id,))
+        con.execute("INSERT INTO patient_templates(patient_id, embedding, created) VALUES (?,?,?)",
+                    (patient_id, emb.tobytes(), now_ts()))
+        return "added"
+
+
+def template_count(patient_id):
+    with _lock, _db() as con:
+        return con.execute("SELECT COUNT(*) FROM patient_templates WHERE patient_id=?", (patient_id,)).fetchone()[0]
 
 
 # ------------------------------ tashriflar ----------------------------------- #

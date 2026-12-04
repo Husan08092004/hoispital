@@ -1,4 +1,5 @@
 """Baza: hodisalar, xodimlar va kunlik tashrifchilar (yuz izlari)."""
+import contextlib
 import datetime as dt
 import sqlite3
 import threading
@@ -12,10 +13,18 @@ MATCH = 0.38  # SFace kosinus o'xshashligi: shundan yuqori bo'lsa bir odam
 _lock = threading.Lock()
 
 
+@contextlib.contextmanager
 def _db():
+    """`with _db() as con:` — blok oxirida commit (xato bo'lsa rollback) va ulanish ALBATTA yopiladi.
+    sqlite3.Connection'ning o'z `with` bloki faqat commit qiladi, ulanishni yopmaydi: VPS'da har so'rov
+    ochiq qoldirgan ulanishlar 1024 limitga yetib, server "Too many open files" bilan to'xtab qolgan edi."""
     con = sqlite3.connect(DB_PATH)
     con.row_factory = sqlite3.Row
-    return con
+    try:
+        with con:
+            yield con
+    finally:
+        con.close()
 
 
 def now_ts():
