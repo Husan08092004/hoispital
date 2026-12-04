@@ -400,3 +400,28 @@ Bu birinchi (MVP) bosqich — quyidagilar hali qo'shilmagan: ko'p kamera/xona bo
 ### Maxfiylik qo'shimchasi
 
 [8-bo'limdagi](#8-maxfiylik-va-qonun) talablar endi bemor ismi/telefoniga ham tegishli: bu ham **shaxsga doir ma'lumot**. Telefon raqami hech qachon saytning API orqali to'liq ko'rinmaydi (doim `+998 90 *** ** 33` kabi maxfiylashtirilgan), uni faqat Telegram bot jarayonining o'zi biladi. Bot tokeni hech qachon loglanmaydi, saytga chiqarilmaydi.
+
+---
+
+## 12. Telegram bot VPS'da (registry rejimi)
+
+Kamera noutbukka kabel bilan ulangan, shuning uchun kamera va yuz tanish **noutbukda** qoladi. Telegram bot esa noutbuk o'chiq bo'lsa ham ishlashi uchun **VPS'da** turadi.
+
+```
+Bemor ─► Telegram ─► VPS: registry_server.py (bot + bemorlar ro'yxati + QR tokenlar)
+                              ▲  HTTPS + REGISTRY_SECRET
+                              │
+                     Noutbuk: app.py + registry_client.py (kamera, yuz izlari, statistika)
+```
+
+- Noutbuk har 10 soniyada VPS'dan yangi bemorlarni oladi. Bemor id'lari ikkala joyda bir xil.
+- **Yuz izlari VPS'ga yuborilmaydi**, ular faqat noutbukda saqlanadi.
+- Kamera QR'ni o'qisa, token VPS'da tekshiriladi. Bemorga xabar VPS'dagi bot orqali boradi.
+- Bemorni saytdan o'chirish uni VPS'dan ham o'chiradi.
+- Internet uzilsa, kamera va sanash ishlayveradi. Faqat yangi ro'yxatdan o'tganlar va QR check-in kutib turadi.
+
+**VPS:** `/opt/clinic-bot`, servis `clinic-bot` (`systemctl status clinic-bot`, loglar: `journalctl -u clinic-bot -f`). `.env` da `TELEGRAM_BOT_TOKEN` va `REGISTRY_SECRET` bor. nginx HTTPS orqali `127.0.0.1:8090` ga uzatadi.
+
+**Noutbuk `.env`:** `REGISTRY_URL` va `REGISTRY_SECRET` (VPS'dagi bilan bir xil). Bu yerda `TELEGRAM_BOT_TOKEN` **bo'lmasligi kerak**: bitta tokenni ikki joyda ishlatib bo'lmaydi.
+
+Kodni yangilash: o'zgargan fayllarni (`envfile.py store.py patients.py checkin.py telegram_bot.py registry_server.py`) `/opt/clinic-bot/` ga ko'chirib, `systemctl restart clinic-bot`.

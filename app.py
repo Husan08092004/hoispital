@@ -18,6 +18,7 @@ from ultralytics import YOLO
 
 import checkin
 import patients
+import registry_client
 import store
 from counting import (DEFAULT_DOOR, DEFAULT_LINE, DOOR_SOURCES, MODES, SIDES, DoorLearner, DoorZoneCounter,
                       LineCrossCounter, box_iou, legacy_to_line, other_side, replay_tracks, validate_door,
@@ -249,6 +250,7 @@ class PeopleCounter(threading.Thread):
         self._backlog = []            # eshik hali topilmaganda tugagan yo'llar — topilgach qayta hisoblanadi
         self._frame_size = (16, 9)
         self._qr = cv2.QRCodeDetector()
+        self._last_remote_qr = None
         self._frame_no = 0
         self._reset_tracks()
 
@@ -395,7 +397,13 @@ class PeopleCounter(threading.Thread):
             return   # OpenCV ba'zan noaniq konturlarda xato tashlaydi — bu kadrni shunchaki o'tkazib yuboramiz
         if not text:
             return
-        patient_id = checkin.scan(text)
+        if isinstance(bot, registry_client.RemoteBot):
+            if text == self._last_remote_qr:
+                return   # bir xil QR har kadrda VPS'ga qayta-qayta yuborilmasin
+            self._last_remote_qr = text
+            patient_id = bot.scan(text)
+        else:
+            patient_id = checkin.scan(text)
         if not patient_id:
             return   # noma'lum, eskirgan yoki allaqachon ishlatilgan token — jim e'tibor bermaymiz
         row = checkin.active_scanned()
@@ -839,7 +847,10 @@ class Handler(BaseHTTPRequestHandler):
                 patients.enroll_face(pid, emb)
                 return self._json({"enrolled": True, "id": pid})
             if path == "/api/patients/delete":
-                return self._json({"deleted": patients.delete_patient(int(self._body().get("id", 0)))})
+                pid = int(self._body().get("id", 0))
+                if isinstance(bot, registry_client.RemoteBot):
+                    bot.delete_patient(pid)   # avval VPS'da — aks holda keyingi sinxronda qaytib keladi
+                return self._json({"deleted": patients.delete_patient(pid)})
             self._json({"error": "Topilmadi"}, 404)
         except (ValueError, TypeError) as e:
             self._json({"error": str(e)}, 400)
@@ -885,7 +896,7 @@ def main():
     settings = Settings()
     counter = PeopleCounter(settings)
     counter.start()
-    bot = TelegramBot()
+    bot = registry_client.RemoteBot() if registry_client.enabled() else TelegramBot()
     bot.start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True

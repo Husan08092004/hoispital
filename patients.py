@@ -123,6 +123,40 @@ def create_or_update(tg_id, full_name, phone):
         return cur.lastrowid, full_name
 
 
+def changed_since(since=None):
+    """Registry serveri uchun: `since` dan keyin o'zgargan bemorlar (yuz izisiz — u faqat noutbukda)."""
+    sql = "SELECT id, full_name, phone, telegram_user_id, updated FROM patients"
+    args = ()
+    if since:
+        sql += " WHERE updated >= ?"
+        args = (since,)
+    with _lock, _db() as con:
+        return [dict(r) for r in con.execute(sql + " ORDER BY updated, id", args)]
+
+
+def upsert_from_registry(row):
+    """Noutbuk tomoni: VPS'dagi bemorni lokal bazaga yozadi. id VPS bilan bir xil saqlanadi,
+    lokal yuz izi (embedding) tegilmaydi."""
+    with _lock, _db() as con:
+        # Bir xil telefon boshqa id bilan qolib ketgan bo'lsa (masalan lokal bot davridan) — VPS id'siga o'tkazamiz.
+        old = con.execute("SELECT id FROM patients WHERE phone=? AND id<>?", (row["phone"], row["id"])).fetchone()
+        if old and not con.execute("SELECT 1 FROM patients WHERE id=?", (row["id"],)).fetchone():
+            con.execute("UPDATE patients SET id=? WHERE id=?", (row["id"], old["id"]))
+            con.execute("UPDATE patient_visits SET patient_id=? WHERE patient_id=?", (row["id"], old["id"]))
+            con.execute("UPDATE events SET patient_id=? WHERE patient_id=?", (row["id"], old["id"]))
+        elif old:
+            con.execute("DELETE FROM patients WHERE id=?", (old["id"],))
+        con.execute(
+            "UPDATE patients SET telegram_user_id=NULL WHERE telegram_user_id=? AND id<>?",
+            (row["telegram_user_id"], row["id"]))
+        ts = now_ts()
+        con.execute(
+            "INSERT INTO patients(id, full_name, phone, telegram_user_id, embedding, created, updated)"
+            " VALUES (?,?,?,?,NULL,?,?) ON CONFLICT(id) DO UPDATE SET full_name=excluded.full_name,"
+            " phone=excluded.phone, telegram_user_id=excluded.telegram_user_id",
+            (row["id"], row["full_name"], row["phone"], row["telegram_user_id"], ts, ts))
+
+
 def enroll_face(patient_id, emb):
     """Yuz izini (qayta) yozadi — xodim ro'yxatga olish tugmasi orqali, bir martalik, o'rtachalanmaydi."""
     with _lock, _db() as con:

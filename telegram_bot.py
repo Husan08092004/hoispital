@@ -12,7 +12,10 @@ import time
 import urllib.error
 import urllib.request
 
-import qrcode
+try:
+    import qrcode
+except ImportError:  # qrcode faqat bot uchun kerak — u yo'q bo'lsa ham sayt ishlasin
+    qrcode = None
 
 import checkin
 import envfile
@@ -101,6 +104,9 @@ class TelegramBot(threading.Thread):
     def run(self):
         if not self.token:
             print("TELEGRAM_BOT_TOKEN topilmadi — .env fayliga token yozing. Bot ishlamaydi.", flush=True)
+            return
+        if qrcode is None:
+            print("'qrcode' kutubxonasi o'rnatilmagan (pip install qrcode). Bot ishlamaydi.", flush=True)
             return
         while not self.ok:
             try:

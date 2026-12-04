@@ -60,6 +60,17 @@ def scan(raw_token):
         return row["patient_id"]
 
 
+def record_remote_scan(patient_id):
+    """Token VPS'da tekshirilgan (registry rejimi): lokal 'scanned' yozuv yaratamiz, shunda
+    active_scanned/complete/expire_stale o'zgarishsiz ishlaydi. Muddat — yuz kutish oynasi."""
+    ts = now_ts()
+    expires = (dt.datetime.now() + dt.timedelta(seconds=FACE_WINDOW)).strftime("%Y-%m-%d %H:%M:%S")
+    with _lock, _db() as con:
+        con.execute(
+            "INSERT INTO checkin_tokens(patient_id, token_hash, status, created, expires_at, scanned_at)"
+            " VALUES (?,?,'scanned',?,?,?)", (patient_id, "remote", ts, expires, ts))
+
+
 def active_scanned():
     """Hozir yuz kutilayotgan ('scanned') tokenlardan eng oxirgisi, yoki None."""
     with _lock, _db() as con:
