@@ -80,6 +80,14 @@ To'xtatish uchun oynada `Ctrl+C` bosing yoki oynani yoping.
 
 > Dastur ishga tushganda modellar 10–20 soniya yuklanadi. Shu vaqt ichida saytda "Kamera ochilmoqda..." yozuvi turadi.
 
+### Telegram bot uchun sozlash (bemorlarni ro'yxatdan o'tkazish)
+
+`.env.example` faylidan nusxa olib `.env` nomi bilan saqlang, keyin [@BotFather](https://t.me/BotFather)'dan olingan tokenni yozing:
+```
+TELEGRAM_BOT_TOKEN=...
+```
+`.env` fayli `.gitignore`'da — hech qachon git'ga qo'shilmaydi. Token bo'lmasa dastur baribir ishlaydi, faqat Telegram bot o'chirilgan bo'ladi (konsolda shu haqida yoziladi). Batafsil: [11-bo'lim](#11-bemorlar-qr--telegram-bot).
+
 ---
 
 ## 3. Sayt
@@ -347,3 +355,48 @@ Testlar kamera va bazasiz ishlaydi. Ular quyidagilarni tekshiradi:
 - ikki odamning bir vaqtda o'tishi;
 - qiya chiziq va chiziq uchini aylanib o'tish;
 - sozlamalarning saqlanishi, eski formatdan migratsiya va buzilgan sozlamalar fayli.
+
+---
+
+## 11. Bemorlar: QR + Telegram bot
+
+Bu bo'lim bemorga doimiy shaxs (ism-familiya) berib, kamerada endi "Tashrifchi #5" emas, ism ko'rsatiladi.
+
+### Qanday ishlaydi
+
+1. Saytning **"Bemorlar"** bo'limida bitta **doimiy QR kod** bor — u hamma bemor uchun bir xil, muddati tugamaydi.
+2. Bemor QR'ni Telegram orqali skanerlaydi, bot (`@BotFather`'dan yaratilgan) telefon raqami va ism-familiyasini so'raydi, so'ngra tasdiqlaydi.
+3. Ro'yxatdan o'tgandan keyin, bemor reception kamerasi oldida turganida, xodim **"Bemorlar"** bo'limida uning ismini topib, **"Yuzni ro'yxatga olish"** tugmasini bosadi (xodim qo'shishdagi kabi, 3 soniya kamera orqali yuz izi olinadi).
+4. Shundan keyin kamera bemorni taniganda, ekranda ismi va ishonch foizi ko'rinadi: `Ism Familiya (NN%)`.
+
+### Ishonch darajalari
+
+Yuzni tanish 100% aniq emas — shu sababli har doim foiz bilan ko'rsatiladi:
+- **Yuqori** — `.env`'dagi `PATIENT_HIGH_CONFIDENCE` dan yuqori (standart **0.55**);
+- **O'rta** — `PATIENT_MATCH_THRESHOLD` dan yuqori, lekin yuqori chegaradan past (standart **0.38**);
+- Bulardan past bo'lsa — "Noma'lum" deb qoladi, bemor sifatida hisoblanmaydi (odatdagi anonim tashrifchi sifatida sanaladi, hech kim sanashdan tushmaydi).
+
+Bu ikki chegara **hardcode qilinmagan** — haqiqiy kamera bilan bir necha kun sinab, kerak bo'lsa `.env` faylida sozlang.
+
+### Xodim ro'yxatdan o'tish bilan bemor ro'yxatdan o'tishning farqi
+
+Xodimlar (`staff`) va kunlik anonim tashrifchilar (`visitors`) jadvallari **o'zgarmadi** — ular avvalgidek ishlaydi. Bemorlar (`patients`) alohida, **kun bo'yicha tozalanmaydigan** doimiy jadval: bir marta ro'yxatdan o'tgan bemor ertaga ham, indinga ham o'z ismi bilan tanilади.
+
+### Hozircha yo'q narsalar (keyingi bosqich)
+
+Bu birinchi (MVP) bosqich — quyidagilar hali qo'shilmagan: ko'p kamera/xona bo'yicha "safar" (journey) kuzatuvi, login/rol tizimi (RBAC), analitika paneli, avtomatik ogohlantirishlar. Bular keyingi bosqichlarda qo'shiladi.
+
+### Yangi fayllar
+
+| Fayl | Vazifasi |
+|---|---|
+| [patients.py](patients.py) | Bemorlar bazasi: ro'yxatdan o'tish, yuz bo'yicha tanish, tashriflar tarixi |
+| [telegram_bot.py](telegram_bot.py) | Telegram bot: QR orqali ro'yxatdan o'tish suhbati |
+| [envfile.py](envfile.py) | `.env` faylini o'qish (qo'shimcha kutubxonasiz) |
+| [static/patients.js](static/patients.js) | "Bemorlar" bo'limi: QR, ro'yxat, qidirish, profil |
+| [tests/test_patients.py](tests/test_patients.py) | Bemor identifikatsiyasi testlari |
+| `.env` | Telegram tokeni va ishonch chegaralari (maxfiy, git'ga qo'shilmaydi) |
+
+### Maxfiylik qo'shimchasi
+
+[8-bo'limdagi](#8-maxfiylik-va-qonun) talablar endi bemor ismi/telefoniga ham tegishli: bu ham **shaxsga doir ma'lumot**. Telefon raqami hech qachon saytning API orqali to'liq ko'rinmaydi (doim `+998 90 *** ** 33` kabi maxfiylashtirilgan), uni faqat Telegram bot jarayonining o'zi biladi. Bot tokeni hech qachon loglanmaydi, saytga chiqarilmaydi.

@@ -16,11 +16,14 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+import checkin
+import patients
 import store
 from counting import (DEFAULT_DOOR, DEFAULT_LINE, DOOR_SOURCES, MODES, SIDES, DoorLearner, DoorZoneCounter,
                       LineCrossCounter, box_iou, legacy_to_line, other_side, replay_tracks, validate_door,
                       validate_line)
 from faces import FaceAnalyzer
+from telegram_bot import TelegramBot
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
@@ -218,6 +221,8 @@ class PeopleCounter(threading.Thread):
     LATE = 6.0           # chiziqdan o'tgach yuz shuncha soniya ichida ko'rinsa ham yoziladi
     TEST_SECONDS = 180   # test rejimi shuncha soniyadan keyin o'zi to'xtaydi
     FLASH = 1.5          # "KIRDI"/"CHIQDI" yozuvi videoda shuncha soniya turadi
+    PATIENT_CONFIRM = 2  # bemor moslik ketma-ket shuncha marta chiqsagina tasdiqlanadi (yolg'on moslikdan himoya)
+    QR_SCAN_EVERY = 5    # check-in QR shuncha kadrda bir marta qidiriladi (tezlik uchun)
 
     def __init__(self, settings):
         super().__init__(daemon=True)
@@ -243,10 +248,14 @@ class PeopleCounter(threading.Thread):
             self._auto_door = self._auto_est["door"]
         self._backlog = []            # eshik hali topilmaganda tugagan yo'llar — topilgach qayta hisoblanadi
         self._frame_size = (16, 9)
+        self._qr = cv2.QRCodeDetector()
+        self._frame_no = 0
         self._reset_tracks()
 
     def _reset_tracks(self):
         self._seen, self._who, self._conf, self._flash = {}, {}, {}, {}
+        self._patient_confirm = patients.MatchConfirmer(self.PATIENT_CONFIRM)
+        self._checkin = None  # QR orqali skanerlangan, hozir yuz kutilayotgan ro'yxatga olish: {"token_id","patient_id","deadline"}
         self._paths = {}     # tid -> [(vaqt, (x1, y1, x2, y2) 0..1)] — eshikni o'rganish uchun
         self._pending = {}   # tid -> {"eid", "dir", "until"}
         self.lines.reset()
@@ -328,6 +337,7 @@ class PeopleCounter(threading.Thread):
             if store.today() != day:          # yangi kun: kechagi yuz izlarini o'chiramiz
                 day = store.today()
                 store.purge_old_faces()
+            checkin.expire_stale()            # muddati o'tgan QR tokenlar (hali skanerlanmaganlar ham)
 
             frame = self._process(frame, model, s)
             ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
@@ -341,32 +351,99 @@ class PeopleCounter(threading.Thread):
 
     # ---------------------------------------------------------------- shaxs
     def _identify(self, tid, direction):
-        """Yuz izi bo'yicha: (staff_id, visitor_id). Yuz yo'q bo'lsa (None, None)."""
+        """Yuz izi bo'yicha: (staff_id, visitor_id, patient_id). Yuz yo'q bo'lsa (None, None, None).
+        Tartib: xodim -> ro'yxatdan o'tgan bemor (vaqt bo'yicha tasdiqlangan) -> bugungi anonim
+        tashrifchi (hech kim sanashdan tushmaydi)."""
         emb = self.faces.embedding(tid)
         if emb is None:
-            return None, None
+            return None, None, None
         staff_id, _ = store.match_staff(emb)
         if staff_id:
-            return staff_id, None
+            return staff_id, None, None
+        patient_id, _, _ = patients.match_patient(emb)
+        confirmed = self._patient_confirm.check(tid, patient_id)
+        if confirmed:
+            return None, None, confirmed
         visitor_id, _ = store.match_visitor(emb, self.faces.gender(tid), create=(direction == "in"))
-        return None, visitor_id
+        return None, visitor_id, None
 
     def _label(self, tid):
+        """(ko'rsatiladigan nom, turi) qaytaradi. Turi: 'staff' | 'high' | 'medium' | None."""
         n = self.faces.samples(tid)
         cached = self._who.get(tid)
         if cached is None or n - cached[0] >= 3:
+            name, kind = None, None
             emb = self.faces.embedding(tid)
-            name = store.match_staff(emb)[1] if emb is not None else None
-            cached = self._who[tid] = (n, name)
-        return cached[1]
+            if emb is not None:
+                staff_name = store.match_staff(emb)[1]
+                if staff_name:
+                    name, kind = staff_name, "staff"
+                else:
+                    pid, pname, score = patients.match_patient(emb)
+                    if self._patient_confirm.check(tid, pid):
+                        percent, tier = patients.confidence_tier(score)
+                        name, kind = f"{pname} ({percent}%)", tier
+            cached = self._who[tid] = (n, name, kind)
+        return cached[1], cached[2]
+
+    # ---------------------------------------------------------------- QR check-in (avtomatik ro'yxatga olish)
+    def _scan_checkin_qr(self, frame, now):
+        """Bemor telefonidagi bir martalik QR'ni kameradan o'qiydi. Topilsa, yuz kutish sessiyasini ochadi."""
+        try:
+            text, _, _ = self._qr.detectAndDecode(frame)
+        except cv2.error:
+            return   # OpenCV ba'zan noaniq konturlarda xato tashlaydi — bu kadrni shunchaki o'tkazib yuboramiz
+        if not text:
+            return
+        patient_id = checkin.scan(text)
+        if not patient_id:
+            return   # noma'lum, eskirgan yoki allaqachon ishlatilgan token — jim e'tibor bermaymiz
+        row = checkin.active_scanned()
+        self._checkin = {"token_id": row["id"] if row else None, "patient_id": patient_id,
+                         "deadline": now + checkin.FACE_WINDOW}
+        if bot:
+            bot.notify(patients.telegram_id_of(patient_id), "✅ Tasdiqlandi! Kamera oldida 2-3 soniya tik turing.")
+
+    def _handle_checkin(self, ids, now):
+        """QR tasdiqlangandan keyin: faqat bitta odam ko'rinsa va yuzi yetarli namunaga ega bo'lsa, bog'laydi."""
+        info = self._checkin
+        if now > info["deadline"]:
+            checkin.expire_stale()
+            if bot:
+                bot.notify(patients.telegram_id_of(info["patient_id"]),
+                          "⏱ Vaqt tugadi. Qaytadan urinish uchun \U0001F4F1 QR kodim tugmasini bosing.")
+            self._checkin = None
+            return
+        present = [t for t in ids if t is not None]
+        if len(present) != 1:
+            return   # bir nechta yoki hech kim yo'q — kim ekanini taxmin qilmaymiz, kutamiz
+        tid = present[0]
+        if self.faces.samples(tid) < FaceAnalyzer.MIN_SAMPLES:
+            return
+        emb = self.faces.embedding(tid)
+        if emb is None:
+            return
+        patients.enroll_face(info["patient_id"], emb)
+        if info["token_id"] is not None:
+            checkin.complete(info["token_id"])
+        if bot:
+            bot.notify(patients.telegram_id_of(info["patient_id"]),
+                      "\U0001F389 Yuzingiz muvaffaqiyatli bog'landi! Endi kamera sizni avtomatik taniydi.")
+        self._checkin = None
 
     def _count(self, tid, direction, now):
         g = self.faces.gender(tid)
-        staff_id, visitor_id = self._identify(tid, direction)
-        eid = store.record_event(direction, tid, g, visitor_id, staff_id)
-        if g is None or (staff_id is None and visitor_id is None):
+        staff_id, visitor_id, patient_id = self._identify(tid, direction)
+        eid = store.record_event(direction, tid, g, visitor_id, staff_id, patient_id)
+        if patient_id:
+            (patients.open_visit if direction == "in" else patients.close_visit)(patient_id)
+        # Tashrifchi (visitor_id) hali YAKUNIY shaxs emas: bemor moslik hali tasdiqlanmagan bo'lishi mumkin
+        # (ketma-ket 2 marta kerak — PATIENT_CONFIRM). Shuning uchun faqat xodim/bemor "yakuniy" hisoblanadi,
+        # aks holda LATE oynasi ichida qayta tekshirib, keyin bemorga yangilanadi (_resolve_pending).
+        id_done = staff_id is not None or patient_id is not None
+        if g is None or not id_done:
             self._pending[tid] = {"eid": eid, "dir": direction, "until": now + self.LATE,
-                                  "g": g is not None, "id": staff_id is not None or visitor_id is not None}
+                                  "g": g is not None, "id": id_done}
         return eid
 
     def _apply(self, d, now, test):
@@ -383,7 +460,9 @@ class PeopleCounter(threading.Thread):
             if test:
                 self._add_test_event("cancel", d.tid, d.direction)
             elif d.ref is not None:
-                store.delete_event(d.ref)
+                row = store.delete_event(d.ref)
+                if row and row.get("patient_id"):
+                    patients.cancel_last_event(row["patient_id"], row["direction"])
                 if self._pending.get(d.tid, {}).get("eid") == d.ref:
                     self._pending.pop(d.tid, None)
 
@@ -395,9 +474,13 @@ class PeopleCounter(threading.Thread):
                     store.update_event(p["eid"], gender=g)
                     p["g"] = True
             if not p["id"]:
-                staff_id, visitor_id = self._identify(tid, p["dir"])
-                if staff_id or visitor_id:
-                    store.update_event(p["eid"], staff_id=staff_id, visitor_id=visitor_id)
+                # visitor_id e'tiborga olinmaydi: u allaqachon birinchi yozuvda saqlangan (agar bo'lsa);
+                # bu yerda faqat xodim/bemor sifatida "yakuniy" tasdiqlanishini kutamiz.
+                staff_id, _, patient_id = self._identify(tid, p["dir"])
+                if staff_id or patient_id:
+                    store.update_event(p["eid"], staff_id=staff_id, patient_id=patient_id)
+                    if patient_id:
+                        (patients.open_visit if p["dir"] == "in" else patients.close_visit)(patient_id)
                     p["id"] = True
             if (p["g"] and p["id"]) or now > p["until"]:
                 self._pending.pop(tid, None)
@@ -439,10 +522,15 @@ class PeopleCounter(threading.Thread):
         ids = boxes.id.int().tolist() if boxes is not None and boxes.id is not None else [None] * len(xyxy)
         confs = boxes.conf.tolist() if boxes is not None else []
         self.in_frame = len(xyxy)
+        self._frame_no += 1
+        if self._checkin is None and self._frame_no % self.QR_SCAN_EVERY == 0:
+            self._scan_checkin_qr(frame, now)
 
         for fx, fy, fw, fh in self.faces.update(frame, [(t, *b) for t, b in zip(ids, xyxy)]):
             cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (255, 255, 255), 1)
         self._resolve_pending(now)
+        if self._checkin is not None:
+            self._handle_checkin(ids, now)
 
         for tid, (x1, y1, x2, y2), conf in zip(ids, xyxy, confs):
             cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
@@ -464,8 +552,14 @@ class PeopleCounter(threading.Thread):
                     self._apply(d, now, bool(test))
                 last = self.active.last_direction(tid) if self.active else None
                 color = IN_BGR if last == "in" else OUT_BGR if last == "out" else IDLE_BGR
-                name, g = self._label(tid), self.faces.gender(tid)
-                label = f"#{tid} " + (f"{name} (xodim)" if name else GENDER_UZ.get(g, ""))
+                name, kind = self._label(tid)
+                g = self.faces.gender(tid)
+                if kind == "staff":
+                    label = f"#{tid} {name} (xodim)"
+                elif kind in ("high", "medium"):
+                    label = f"#{tid} {name}"   # OpenCV shrifti emoji chizmaydi, shuning uchun faqat matn
+                else:
+                    label = f"#{tid} " + GENDER_UZ.get(g, "")
             cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
             cv2.circle(frame, (cx, cy), 4, color, -1)
             if label:
@@ -487,6 +581,7 @@ class PeopleCounter(threading.Thread):
         for tid in [t for t, ts in self._seen.items() if now - ts > self.LOST_AFTER]:
             for d in (self._seen, self._who, self._conf, self._flash):
                 d.pop(tid, None)
+            self._patient_confirm.forget(tid)
             self.faces.forget(tid)
         # Eshik ramkasi videoga emas, saytda vektor qatlam sifatida chiziladi
         # (static/door-editor.js) — tahrirlash paytida ikki xil ramka ko'rinmasin.
@@ -546,13 +641,17 @@ class PeopleCounter(threading.Thread):
         events = replay_tracks(door, {b["tid"]: b["path"] for b in backlog}, *self._frame_size)
         for t, direction, tid in events:
             b = by_tid[tid]
-            staff_id = visitor_id = None
+            staff_id = visitor_id = patient_id = None
             if b["emb"] is not None:
                 staff_id, _ = store.match_staff(b["emb"])
                 if not staff_id:
-                    visitor_id, _ = store.match_visitor(b["emb"], b["gender"], create=(direction == "in"))
+                    patient_id, _, _ = patients.match_patient(b["emb"])
+                    if not patient_id:
+                        visitor_id, _ = store.match_visitor(b["emb"], b["gender"], create=(direction == "in"))
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
-            store.record_event(direction, tid, b["gender"], visitor_id, staff_id, ts=ts)
+            store.record_event(direction, tid, b["gender"], visitor_id, staff_id, patient_id, ts=ts)
+            if patient_id:
+                (patients.open_visit if direction == "in" else patients.close_visit)(patient_id, ts)
         print(f"O'rganish paytidagi {len(events)} ta hodisa statistikaga qo'shildi.", flush=True)
 
     def auto_status(self):
@@ -608,6 +707,7 @@ class PeopleCounter(threading.Thread):
 # --------------------------------------------------------------------------- #
 settings = None   # main() da yaratiladi (import paytida faylga tegmasin)
 counter = None
+bot = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -662,6 +762,27 @@ class Handler(BaseHTTPRequestHandler):
             self._static(url.path[len("/static/"):])
         elif url.path == "/api/staff":
             self._json(store.staff_list())
+        elif url.path == "/api/patients":
+            query = q.get("q", [""])[0].strip() or None
+            since = q.get("since", [""])[0].strip() or None
+            self._json(patients.list_patients(query, since))
+        elif url.path == "/api/patients/detail":
+            pid = int(q.get("id", ["0"])[0] or 0)
+            data = patients.get_patient(pid)
+            if data is None:
+                return self._json({"error": "Bemor topilmadi"}, 404)
+            self._json(data)
+        elif url.path == "/api/registration/bot":
+            self._json(bot.status())
+        elif url.path == "/api/registration/qr":
+            if not bot.qr_png:
+                return self._json({"error": "QR hali tayyor emas, biroz kuting"}, 503)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(bot.qr_png)))
+            self.end_headers()
+            self.wfile.write(bot.qr_png)
         elif url.path == "/video":
             self._stream()
         else:
@@ -710,6 +831,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"id": store.staff_add(name, emb), "name": name})
             if path == "/api/staff/delete":
                 return self._json({"deleted": store.staff_delete(int(self._body().get("id", 0)))})
+            if path == "/api/patients/enroll":
+                pid = int(self._body().get("id", 0))
+                if not pid:
+                    raise ValueError("Bemor tanlanmadi")
+                emb = counter.capture_face()
+                patients.enroll_face(pid, emb)
+                return self._json({"enrolled": True, "id": pid})
+            if path == "/api/patients/delete":
+                return self._json({"deleted": patients.delete_patient(int(self._body().get("id", 0)))})
             self._json({"error": "Topilmadi"}, 404)
         except (ValueError, TypeError) as e:
             self._json({"error": str(e)}, 400)
@@ -747,12 +877,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global counter, settings
+    global counter, settings, bot
     DATA.mkdir(exist_ok=True)
     store.init()
+    patients.init()
+    checkin.init()
     settings = Settings()
     counter = PeopleCounter(settings)
     counter.start()
+    bot = TelegramBot()
+    bot.start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
     print(f"Sayt ishga tushdi: http://127.0.0.1:{PORT}", flush=True)

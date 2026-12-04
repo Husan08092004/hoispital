@@ -14,6 +14,7 @@
       <a href="#stats" data-tab="stats">Statistika</a>
       <a href="#line" data-tab="line">Kirish / Chiqish</a>
       <a href="#staff" data-tab="staff">Xodimlar</a>
+      <a href="#patients" data-tab="patients">Bemorlar</a>
       <a href="#camera" data-tab="camera">Kamera</a>
     </nav>
     <label class="date" id="date-wrap">Sana <input type="date" id="date"></label>
@@ -121,6 +122,30 @@
     </section>
   </div>
 
+  <!-- ======================= BEMORLAR ======================= -->
+  <div data-page="patients" class="page" hidden>
+    <section class="grid2">
+      <div class="card">
+        <h2>Ro'yxatdan o'tish (QR)</h2>
+        <div class="stage" id="qr-stage" style="max-width:240px;margin:0 auto;aspect-ratio:1">
+          <img id="qr-img" alt="Ro'yxatdan o'tish QR kodi" src="/api/registration/qr">
+        </div>
+        <p class="note" id="qr-link" style="text-align:center"></p>
+        <p class="note">Bemor shu QR kodni Telegram orqali skanerlaydi, telefon raqami va ismini yuboradi. QR doimiy — hamma uchun bitta, muddati tugamaydi. Ro'yxatdan o'tgandan keyin bemor reception kamerasida turganida, uning yuzini pastdagi ro'yxatdan bir marta "Yuzni ro'yxatga olish" tugmasi bilan yozib qo'ying.</p>
+        <h3 style="margin-top:16px">Oxirgi ro'yxatdan o'tganlar</h3>
+        <div id="patients-recent"><div class="empty">Hali hech kim ro'yxatdan o'tmagan.</div></div>
+      </div>
+      <div class="card">
+        <h2>Bemorlar</h2>
+        <form class="form" id="patients-search" style="margin-bottom:12px">
+          <label>Qidirish<input name="q" placeholder="Ism bo'yicha..." autocomplete="off"></label>
+        </form>
+        <div id="patients-list"></div>
+      </div>
+    </section>
+    <section class="card" id="patient-profile" hidden style="margin-top:16px"></section>
+  </div>
+
   <!-- ======================= KAMERA ======================= -->
   <div data-page="camera" class="page" hidden>
     <section class="card">
@@ -137,6 +162,7 @@
 <div id="tip"></div>
 <div id="toasts" role="status" aria-live="polite"></div>
 <script src="/static/door-editor.js"></script>
+<script src="/static/patients.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

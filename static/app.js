@@ -17,11 +17,12 @@ const App = (() => {
   }
 
   // ------------------------------------------------------------ bo'limlar
-  const PAGES = ['stats', 'line', 'staff', 'camera'];
+  const PAGES = ['stats', 'line', 'staff', 'patients', 'camera'];
   function route() {
     const next = PAGES.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'stats';
     if (next === page) return;
     if (page === 'line') DoorEditorPage.hide();
+    if (page === 'patients') PatientsPage.hide();
     page = next;
     document.querySelectorAll('.page').forEach(p => { p.hidden = p.dataset.page !== page; });
     document.querySelectorAll('nav.tabs a').forEach(a => {
@@ -35,6 +36,7 @@ const App = (() => {
     if (page === 'stats') { loadStats(); statsTimer = setInterval(loadStats, 2000); }
     if (page === 'line') DoorEditorPage.show();
     if (page === 'staff') loadStaff();
+    if (page === 'patients') PatientsPage.show();
     if (page === 'camera') loadCamera();
   }
 
@@ -194,6 +196,7 @@ const App = (() => {
   function init() {
     DoorEditorPage.init();
     initStaff();
+    PatientsPage.init();
     initCamera();
     $('date').onchange = loadStats;
     const dash = $('dash-stage');

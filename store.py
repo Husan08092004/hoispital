@@ -35,7 +35,8 @@ def init():
             " track_id INTEGER)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)")
         cols = {r[1] for r in con.execute("PRAGMA table_info(events)")}
-        for col, typ in (("gender", "TEXT"), ("visitor_id", "INTEGER"), ("staff_id", "INTEGER")):
+        for col, typ in (("gender", "TEXT"), ("visitor_id", "INTEGER"), ("staff_id", "INTEGER"),
+                         ("patient_id", "INTEGER")):
             if col not in cols:
                 con.execute(f"ALTER TABLE events ADD COLUMN {col} {typ}")
         con.execute(
@@ -121,45 +122,49 @@ def match_visitor(emb, gender, create):
 
 
 # ------------------------------ hodisalar --------------------------------- #
-def record_event(direction, track_id, gender=None, visitor_id=None, staff_id=None, ts=None):
+def record_event(direction, track_id, gender=None, visitor_id=None, staff_id=None, patient_id=None, ts=None):
     """ts — hodisaning asl vaqti (eshik o'rganilgach orqaga qarab qo'shilganda). Berilmasa — hozir."""
     with _lock, _db() as con:
         cur = con.execute(
-            "INSERT INTO events(ts, direction, track_id, gender, visitor_id, staff_id) VALUES (?,?,?,?,?,?)",
-            (ts or now_ts(), direction, track_id, gender, visitor_id, staff_id))
+            "INSERT INTO events(ts, direction, track_id, gender, visitor_id, staff_id, patient_id)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (ts or now_ts(), direction, track_id, gender, visitor_id, staff_id, patient_id))
         return cur.lastrowid
 
 
 def delete_event(eid):
-    """Odam chiziqdan o'tib darhol qaytsa, hodisa bekor qilinadi. Tashriflar soni ham qaytariladi."""
+    """Odam chiziqdan o'tib darhol qaytsa, hodisa bekor qilinadi. Tashriflar soni ham qaytariladi.
+    Topilgan hodisani qaytaradi ({"direction", "visitor_id", "patient_id"}) yoki None."""
     with _lock, _db() as con:
-        row = con.execute("SELECT direction, visitor_id FROM events WHERE id=?", (eid,)).fetchone()
+        row = con.execute("SELECT direction, visitor_id, patient_id FROM events WHERE id=?", (eid,)).fetchone()
         if row is None:
-            return False
+            return None
         con.execute("DELETE FROM events WHERE id=?", (eid,))
         if row["direction"] == "in" and row["visitor_id"]:
             con.execute("UPDATE visitors SET visits=MAX(visits-1, 0) WHERE id=?", (row["visitor_id"],))
-        return True
+        return dict(row)
 
 
-def update_event(eid, gender=None, visitor_id=None, staff_id=None):
+def update_event(eid, gender=None, visitor_id=None, staff_id=None, patient_id=None):
     with _lock, _db() as con:
         con.execute("UPDATE events SET gender=COALESCE(gender, ?), visitor_id=COALESCE(visitor_id, ?),"
-                    " staff_id=COALESCE(staff_id, ?) WHERE id=?", (gender, visitor_id, staff_id, eid))
+                    " staff_id=COALESCE(staff_id, ?), patient_id=COALESCE(patient_id, ?) WHERE id=?",
+                    (gender, visitor_id, staff_id, patient_id, eid))
 
 
 def day_stats(day):
     with _lock, _db() as con:
         rows = con.execute(
-            "SELECT e.ts, e.direction, e.track_id, e.gender, e.visitor_id, e.staff_id,"
-            " s.name AS staff_name, v.visits"
+            "SELECT e.ts, e.direction, e.track_id, e.gender, e.visitor_id, e.staff_id, e.patient_id,"
+            " s.name AS staff_name, v.visits, p.full_name AS patient_name"
             " FROM events e LEFT JOIN staff s ON s.id=e.staff_id LEFT JOIN visitors v ON v.id=e.visitor_id"
+            " LEFT JOIN patients p ON p.id=e.patient_id"
             " WHERE e.ts LIKE ? ORDER BY e.ts", (day + "%",)).fetchall()
     hourly = [{"hour": h, "in": 0, "out": 0} for h in range(24)]
     guests = {"in": 0, "out": 0}
     staff = {"in": 0, "out": 0}
     genders = {d: {"male": 0, "female": 0, "unknown": 0} for d in ("in", "out")}
-    unique_ids, unknown_faces = set(), 0
+    unique_ids, unique_patients, unknown_faces = set(), set(), 0
     for r in rows:
         d = r["direction"]
         if r["staff_id"]:
@@ -169,7 +174,9 @@ def day_stats(day):
         hourly[int(r["ts"][11:13])][d] += 1
         genders[d][r["gender"] or "unknown"] += 1
         if d == "in":
-            if r["visitor_id"]:
+            if r["patient_id"]:
+                unique_patients.add(r["patient_id"])
+            elif r["visitor_id"]:
                 unique_ids.add(r["visitor_id"])
             else:
                 unknown_faces += 1
@@ -177,18 +184,21 @@ def day_stats(day):
     for r in rows[-25:][::-1]:
         if r["staff_name"]:
             who = f"Xodim: {r['staff_name']}"
+        elif r["patient_name"]:
+            who = r["patient_name"]
         elif r["visitor_id"]:
             who = f"Tashrifchi #{r['visitor_id']}" + (f" ({r['visits']}-marta)" if (r["visits"] or 0) > 1 else "")
         else:
             who = "Yuzi ko'rinmadi"
         recent.append({"time": r["ts"][11:], "direction": r["direction"], "gender": r["gender"],
-                       "who": who, "staff": bool(r["staff_id"])})
+                       "who": who, "staff": bool(r["staff_id"]), "patient": bool(r["patient_id"])})
+    unique_total = len(unique_ids) + len(unique_patients) + unknown_faces
     return {
         "date": day,
         "in": guests["in"],
         "out": guests["out"],
-        "unique": len(unique_ids) + unknown_faces,
-        "repeat": guests["in"] - len(unique_ids) - unknown_faces,
+        "unique": unique_total,
+        "repeat": guests["in"] - unique_total,
         "inside": max(guests["in"] + staff["in"] - guests["out"] - staff["out"], 0),
         "staff": staff,
         "genders": genders,
