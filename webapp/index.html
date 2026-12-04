@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Klinika: ro'yxatdan o'tish</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #ffffff);
+    --text: var(--tg-theme-text-color, #16181d);
+    --hint: var(--tg-theme-hint-color, #6b7280);
+    --card: var(--tg-theme-secondary-bg-color, #f3f4f6);
+    --accent: var(--tg-theme-button-color, #2481cc);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --ok: #1f9d55;
+    --err: #d93025;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 480px; margin: 0 auto; padding: 20px 16px 32px; }
+  h1 { font-size: 22px; margin: 4px 0 6px; }
+  p { margin: 0 0 12px; }
+  .hint { color: var(--hint); font-size: 14px; }
+  .steps { display: flex; gap: 6px; margin-bottom: 18px; }
+  .steps i { flex: 1; height: 4px; border-radius: 2px; background: var(--card); }
+  .steps i.on { background: var(--accent); }
+  .card { background: var(--card); border-radius: 14px; padding: 14px 16px; margin: 12px 0; }
+  .card ul { margin: 6px 0 0; padding-left: 20px; }
+  .card li { margin: 4px 0; font-size: 15px; }
+  label.check { display: flex; gap: 10px; align-items: flex-start; margin: 14px 0; font-size: 15px; }
+  label.check input { width: 22px; height: 22px; margin: 0; flex: none; accent-color: var(--accent); }
+  input[type=text] { width: 100%; font: inherit; padding: 13px 14px; border-radius: 12px;
+    border: 1px solid rgba(128,128,128,.4); background: var(--bg); color: var(--text); }
+  input[type=text]:focus { outline: 2px solid var(--accent); border-color: transparent; }
+  button { width: 100%; font: inherit; font-weight: 600; padding: 14px; border: 0; border-radius: 12px;
+    background: var(--accent); color: var(--accent-text); margin-top: 12px; cursor: pointer; }
+  button.ghost { background: var(--card); color: var(--text); }
+  button:disabled { opacity: .5; cursor: default; }
+  .msg { min-height: 22px; margin-top: 10px; font-size: 15px; }
+  .msg.err { color: var(--err); }
+  .msg.ok { color: var(--ok); }
+  /* Face ID uslubi: doira ichida video, atrofida chiziqchali halqa.
+     aspect-ratio/inset ishlatilmagan — Telegram Desktop'dagi eski Edge WebView ham to'g'ri chizsin. */
+  .faceid { position: relative; width: 100%; max-width: 320px; margin: 8px auto 0; }
+  .faceid:before { content: ""; display: block; padding-top: 100%; }
+  .faceid svg { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+  .faceid .circle { position: absolute; top: 12%; left: 12%; width: 76%; height: 76%; border-radius: 50%;
+    overflow: hidden; background: #000; }
+  .faceid video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  .tick { stroke: rgba(128,128,128,.35); stroke-width: 3.5; stroke-linecap: round; transition: stroke .25s; }
+  .tick.target { stroke: var(--accent); animation: pulse 1s ease-in-out infinite; }
+  .tick.done { stroke: var(--ok); animation: none; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .arrow { position: absolute; font-size: 34px; font-weight: 700; color: var(--accent); line-height: 1;
+    animation: nudge 1s ease-in-out infinite; pointer-events: none; }
+  .arrow.right { right: -2px; top: 50%; margin-top: -17px; }
+  .arrow.left { left: -2px; top: 50%; margin-top: -17px; }
+  .arrow.up { top: -4px; left: 50%; margin-left: -10px; }
+  .arrow.down { bottom: -4px; left: 50%; margin-left: -10px; }
+  @keyframes nudge { 50% { opacity: .4; } }
+  .instr { text-align: center; font-size: 20px; font-weight: 600; margin: 14px 0 4px; min-height: 28px; }
+  .sub { text-align: center; color: var(--hint); font-size: 14px; min-height: 20px; }
+  .done { text-align: center; padding-top: 24px; }
+  .done .big { font-size: 64px; line-height: 1; margin-bottom: 12px; }
+  .row { display: flex; justify-content: space-between; gap: 12px; font-size: 15px; padding: 4px 0; }
+  .row span:first-child { color: var(--hint); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="steps" id="steps"><i></i><i></i><i></i><i></i></div>
+
+  <!-- 0: yuklanmoqda / xato -->
+  <section id="s-load">
+    <p class="hint" id="load-msg">Yuklanmoqda…</p>
+  </section>
+
+  <!-- 1: rozilik -->
+  <section id="s-consent" hidden>
+    <h1>Ro'yxatdan o'tish</h1>
+    <p class="hint">Klinikaga kelganingizda kamera sizni tanishi va navbatingizni tezlashtirishi uchun.</p>
+    <div class="card">
+      <strong>Qanday ma'lumot olinadi</strong>
+      <ul>
+        <li>Ism-familiya va telefon raqamingiz</li>
+        <li>Yuzingizning raqamli izi (128 ta son). <b>Rasmning o'zi saqlanmaydi.</b></li>
+      </ul>
+    </div>
+    <div class="card">
+      <strong>Nima uchun</strong>
+      <ul>
+        <li>Klinika kamerasi sizni tanib, tashrifingizni qayd qiladi</li>
+        <li>Ma'lumotlar uchinchi shaxslarga berilmaydi</li>
+        <li>Istalgan vaqtda klinikaga murojaat qilib o'chirtirishingiz mumkin</li>
+      </ul>
+    </div>
+    <label class="check"><input type="checkbox" id="consent">
+      <span>Shaxsga doir va biometrik ma'lumotlarim yuqoridagi maqsadda ishlatilishiga roziman</span></label>
+    <button id="consent-next" disabled>Davom etish</button>
+  </section>
+
+  <!-- 2: telefon -->
+  <section id="s-phone" hidden>
+    <h1>Telefon raqami</h1>
+    <p class="hint">Raqamingiz Telegram orqali tasdiqlanadi — qo'lda yozish shart emas.</p>
+    <button id="phone-share">📱 Raqamni ulashish</button>
+    <div class="msg" id="phone-msg"></div>
+  </section>
+
+  <!-- 3: ism -->
+  <section id="s-name" hidden>
+    <h1>Ism va familiya</h1>
+    <p class="hint">Hujjatingizdagidek yozing.</p>
+    <input type="text" id="name" autocomplete="name" maxlength="80" placeholder="Masalan: Alisher Valiyev">
+    <button id="name-next">Davom etish</button>
+    <div class="msg" id="name-msg"></div>
+  </section>
+
+  <!-- 4: yuz -->
+  <section id="s-face" hidden>
+    <h1>Yuzni ro'yxatga olish</h1>
+    <div class="faceid" id="faceid">
+      <svg id="ring" viewBox="0 0 300 300" aria-hidden="true"></svg>
+      <div class="circle"><video id="video" playsinline autoplay muted></video></div>
+      <div class="arrow" id="arrow" hidden></div>
+    </div>
+    <p class="instr" id="instr" aria-live="polite">Kamera ochilmoqda…</p>
+    <p class="sub" id="sub">Yorug' joyda turing. Ko'zoynak va niqobni yeching.</p>
+    <button id="face-retry" hidden>Qaytadan boshlash</button>
+    <div class="msg" id="face-msg"></div>
+  </section>
+
+  <!-- 5: tayyor -->
+  <section id="s-done" class="done" hidden>
+    <div class="big">✅</div>
+    <h1>Tayyor!</h1>
+    <p class="hint">Klinikaga kelganingizda kamera sizni avtomatik taniydi.</p>
+    <div class="card" style="text-align:left">
+      <div class="row"><span>Ism</span><span id="d-name"></span></div>
+      <div class="row"><span>Telefon</span><span id="d-phone"></span></div>
+      <div class="row"><span>Yuz</span><span id="d-face"></span></div>
+    </div>
+    <button id="done-close">Yopish</button>
+    <button class="ghost" id="done-reface">Yuzni qayta olish</button>
+  </section>
+</main>
+
+<script>
+// Skript xato bilan to'xtasa, "Yuklanmoqda…" o'rniga sababini ko'rsatamiz (diagnostika uchun).
+window.onerror = function (msg) {
+  var el = document.getElementById("load-msg");
+  if (el && !document.getElementById("s-load").hidden) el.textContent = "Xatolik: " + msg;
+};
+</script>
+<script>
+(() => {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  const $ = (id) => document.getElementById(id);
+  const sections = ["load", "consent", "phone", "name", "face", "done"];
+  let profile = null;
+  let stream = null;
+
+  if (tg) { tg.ready(); tg.expand(); }
+  const initData = tg ? tg.initData : "";
+
+  function show(name) {
+    sections.forEach((s) => { $("s-" + s).hidden = s !== name; });
+    const idx = { consent: 1, phone: 2, name: 3, face: 4, done: 5 }[name] || 0;
+    Array.prototype.forEach.call($("steps").children, (el, i) => el.classList.toggle("on", i < idx));
+    $("steps").hidden = name === "load" || name === "done";
+    if (name === "face") startCamera(); else stopCamera();
+  }
+
+  function setMsg(id, text, kind) {
+    const el = $(id);
+    el.textContent = text || "";
+    el.className = "msg" + (kind ? " " + kind : "");
+  }
+
+  async function api(path, extra) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ initData: initData }, extra || {})),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Server xatosi (" + res.status + ")");
+    return data;
+  }
+
+  function haptic(type) {
+    try { tg && tg.HapticFeedback.notificationOccurred(type); } catch (e) { /* eski Telegram */ }
+  }
+
+  // Profilga qarab keyingi qadamni tanlaymiz — ilova qayta ochilsa ham to'g'ri joydan davom etadi.
+  function route() {
+    if (!profile.registered) {
+      if (!$("consent").checked) return show("consent");
+      if (!profile.phone) return show("phone");
+      return show("name");
+    }
+    if (!profile.has_face) return show("face");
+    fillDone();
+    show("done");
+  }
+
+  function fillDone() {
+    $("d-name").textContent = profile.full_name || "";
+    $("d-phone").textContent = profile.phone || "";
+    $("d-face").textContent = profile.has_face ? "Qo'shilgan ✓" : "Yo'q";
+  }
+
+  async function boot() {
+    if (!initData) {
+      $("load-msg").textContent = "Bu sahifani Telegram'dagi bot orqali oching.";
+      return;
+    }
+    try {
+      profile = await api("/webapp/me");
+      $("name").value = profile.registered ? "" : (profile.full_name || "");
+      route();
+    } catch (e) {
+      $("load-msg").textContent = e.message;
+    }
+  }
+
+  // ---------- 1. rozilik
+  $("consent").addEventListener("change", () => { $("consent-next").disabled = !$("consent").checked; });
+  $("consent-next").addEventListener("click", route);
+
+  // ---------- 2. telefon (Telegram kontakt — bot raqam egasini tekshiradi)
+  $("phone-share").addEventListener("click", () => {
+    if (!tg || !tg.requestContact) {
+      setMsg("phone-msg", "Telegram'ni yangilang: bu versiya raqam ulashishni qo'llamaydi.", "err");
+      return;
+    }
+    tg.requestContact(async (shared) => {
+      if (!shared) { setMsg("phone-msg", "Raqam ulashilmadi. Ro'yxatdan o'tish uchun u kerak.", "err"); return; }
+      setMsg("phone-msg", "Tekshirilmoqda…");
+      // Raqam botga xabar sifatida keladi; u yozilguncha biroz kutamiz.
+      for (let i = 0; i < 15; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        try { profile = await api("/webapp/me"); } catch (e) { continue; }
+        if (profile.phone) { setMsg("phone-msg", ""); haptic("success"); return route(); }
+      }
+      setMsg("phone-msg", "Raqam hali kelmadi. Botga o'z raqamingizni yuborganingizni tekshirib, qayta bosing.", "err");
+    });
+  });
+
+  // ---------- 3. ism
+  $("name-next").addEventListener("click", async () => {
+    const name = $("name").value.trim().replace(/\s+/g, " ");
+    if (name.split(" ").length < 2) { setMsg("name-msg", "Ism va familiyani yozing.", "err"); return; }
+    $("name-next").disabled = true;
+    setMsg("name-msg", "Saqlanmoqda…");
+    try {
+      profile = await api("/webapp/register", { full_name: name, consent: true });
+      setMsg("name-msg", "");
+      route();
+    } catch (e) {
+      setMsg("name-msg", e.message, "err");
+    } finally {
+      $("name-next").disabled = false;
+    }
+  });
+
+  // ---------- 4. yuz (Face ID uslubi: avval to'g'ri, keyin o'ng/chap/tepa/past — hammasi avtomatik)
+  // Chegaralar face_enroll.py dagi bilan bir xil; server yakunda har bir burilishni qayta tekshiradi.
+  const YAW_TURN = 0.22, PITCH_TURN = 0.09, CENTER_YAW = 0.15;
+  const ORDER = ["right", "left", "up", "down"];
+  const TEXT = {
+    right: ["Boshingizni sekin o'ngga buring", "›"],
+    left: ["Endi chapga buring", "‹"],
+    up: ["Tepaga qarang", "˄"],
+    down: ["Pastga qarang", "˅"],
+  };
+  const FRONT_NEEDED = 3;
+  const TIME_LIMIT = 60000;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  let run = 0;          // har bir urinish raqami — eski tsikl yangisiga aralashmasin
+  let st = null;        // joriy urinish holati
+
+  // Halqa: 72 ta chiziqcha. Burchak 0 — ekranning o'ng tomoni (video oynadek, shuning uchun
+  // odamning o'ng tomoni ekranda ham o'ngda).
+  const ticks = [];
+  (function buildRing() {
+    const svg = $("ring");
+    const NS = "http://www.w3.org/2000/svg";
+    for (let i = 0; i < 72; i++) {
+      const a = (i * 5) * Math.PI / 180;
+      const deg = i * 5;
+      const sector = deg < 45 || deg >= 315 ? "right" : deg < 135 ? "up" : deg < 225 ? "left" : "down";
+      const line = document.createElementNS(NS, "line");
+      line.setAttribute("x1", 150 + 128 * Math.cos(a));
+      line.setAttribute("y1", 150 - 128 * Math.sin(a));
+      line.setAttribute("x2", 150 + 144 * Math.cos(a));
+      line.setAttribute("y2", 150 - 144 * Math.sin(a));
+      line.setAttribute("class", "tick");
+      svg.appendChild(line);
+      ticks.push({ el: line, sector: sector });
+    }
+  })();
+
+  function paintRing() {
+    const next = st && st.phase === "turn" ? nextTarget() : null;
+    ticks.forEach((t) => {
+      let cls = "tick";
+      if (st && st.poses[t.sector]) cls += " done";
+      else if (t.sector === next) cls += " target";
+      else if (st && st.phase === "center" && st.front.length) cls += st.front.length * 24 > ticks.indexOf(t) ? " done" : "";
+      t.el.setAttribute("class", cls);
+    });
+    const arrow = $("arrow");
+    arrow.hidden = !next;
+    if (next) { arrow.className = "arrow " + next; arrow.textContent = TEXT[next][1]; }
+  }
+
+  function nextTarget() {
+    for (let i = 0; i < ORDER.length; i++) if (!st.poses[ORDER[i]]) return ORDER[i];
+    return null;
+  }
+
+  function say(instr, sub) {
+    $("instr").textContent = instr;
+    if (sub !== undefined) $("sub").textContent = sub;
+  }
+
+  function grab(w) {
+    const video = $("video");
+    const h = Math.round(w * video.videoHeight / video.videoWidth);
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    c.getContext("2d").drawImage(video, 0, 0, w, h);   // oyna effektisiz — kamera ko'rgandek
+    return c.toDataURL("image/jpeg", 0.8);
+  }
+
+  async function startCamera() {
+    setMsg("face-msg", "");
+    $("face-retry").hidden = true;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return cameraFailed();
+    }
+    try {
+      if (!stream) {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+        $("video").srcObject = stream;
+      }
+      await $("video").play().catch(() => {});
+    } catch (e) {
+      return cameraFailed();
+    }
+    for (let i = 0; i < 50 && !$("video").videoWidth; i++) await sleep(100);
+    begin();
+  }
+
+  function cameraFailed() {
+    say("Kamera ochilmadi", "Yuzni ro'yxatga olish uchun ilovani telefoningizda oching va kameraga ruxsat bering.");
+    $("face-retry").hidden = false;
+  }
+
+  function stopCamera() {
+    run++;
+    if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  }
+
+  function begin() {
+    const my = ++run;
+    st = { phase: "center", front: [], base: [], poses: {}, poseVals: {}, started: Date.now() };
+    paintRing();
+    say("Yuzingizni doiraga joylang", "Telefonni yuz balandligida, qo'l uzunligida tuting");
+    loop(my);
+  }
+
+  async function loop(my) {
+    while (my === run && st.phase !== "send") {
+      const t0 = Date.now();
+      if (t0 - st.started > TIME_LIMIT) return fail("Vaqt tugadi. Qaytadan urinib ko'ring.");
+      const frame = grab(480);
+      let r;
+      try {
+        r = await api("/webapp/pose", { image: frame });
+      } catch (e) {
+        if (my !== run) return;
+        say("Aloqa sekin…", e.message);
+        await sleep(800);
+        continue;
+      }
+      if (my !== run) return;
+      if (!r.busy) step(r, frame);
+      await sleep(Math.max(0, 260 - (Date.now() - t0)));
+    }
+    if (my === run && st.phase === "send") send(my);
+  }
+
+  function step(r, frame) {
+    if (r.faces === 0) return say("Yuzingiz ko'rinmayapti", "Yorug'roq joyga o'ting, kameraga qarang");
+    if (r.faces > 1) return say("Kadrda faqat siz bo'ling", "Boshqa odamlar chetga chiqsin");
+    if (st.phase === "center") {
+      if (r.size < 0.24) return say("Yaqinroq keling", "");
+      if (r.size > 0.75) return say("Biroz uzoqroq", "");
+      if (Math.abs(r.cx - 0.5) > 0.15 || Math.abs(r.cy - 0.5) > 0.2) return say("Yuzingizni doira markaziga joylang", "");
+      if (Math.abs(r.yaw) > CENTER_YAW) return say("Kameraga to'g'ri qarang", "");
+      st.front.push(frame);
+      st.base.push([r.yaw, r.pitch]);
+      say("Qimirlamang…", "");
+      if (st.front.length >= FRONT_NEEDED) {
+        st.yaw0 = st.base.reduce((s, b) => s + b[0], 0) / st.base.length;
+        st.pitch0 = st.base.reduce((s, b) => s + b[1], 0) / st.base.length;
+        st.phase = "turn";
+        haptic("success");
+      }
+      paintRing();
+      if (st.phase === "turn") say(TEXT[nextTarget()][0], "Sekin buring — kadr o'zi olinadi");
+      return;
+    }
+    // phase === "turn": istalgan tomonga yetgan burilish o'sha tomonni yopadi
+    const dy = r.yaw - st.yaw0, dp = r.pitch - st.pitch0;
+    const hit = { right: dy <= -YAW_TURN, left: dy >= YAW_TURN, up: dp <= -PITCH_TURN, down: dp >= PITCH_TURN };
+    let got = false;
+    ORDER.forEach((d) => {
+      if (!st.poses[d] && hit[d]) { st.poses[d] = frame; got = true; }
+    });
+    if (got) {
+      try { tg && tg.HapticFeedback.impactOccurred("light"); } catch (e) { /* eski Telegram */ }
+    }
+    const next = nextTarget();
+    paintRing();
+    if (!next) { st.phase = "send"; return say("Tekshirilmoqda…", ""); }
+    say(TEXT[next][0], got ? "Yaxshi!" : "Sekin buring — kadr o'zi olinadi");
+  }
+
+  async function send(my) {
+    try {
+      const res = await api("/webapp/face", { front: st.front, poses: st.poses });
+      if (my !== run) return;
+      profile = res;
+      haptic("success");
+      fillDone();
+      show("done");
+    } catch (e) {
+      if (my !== run) return;
+      fail(e.message);
+    }
+  }
+
+  function fail(message) {
+    run++;
+    haptic("error");
+    say("Yakunlanmadi", "");
+    setMsg("face-msg", message, "err");
+    $("arrow").hidden = true;
+    $("face-retry").hidden = false;
+  }
+
+  $("face-retry").addEventListener("click", () => startCamera());
+
+  // ---------- 5. tayyor
+  $("done-close").addEventListener("click", () => (tg ? tg.close() : window.close()));
+  $("done-reface").addEventListener("click", () => show("face"));
+
+  boot();
+})();
+</script>
+</body>
+</html>

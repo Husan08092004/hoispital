@@ -25,6 +25,7 @@ envfile.load()
 
 API = "https://api.telegram.org/bot{token}/{method}"
 QR_BUTTON = "\U0001F4F1 QR kodim"
+WEBAPP_URL = os.environ.get("WEBAPP_URL", "").strip()   # Mini App manzili (HTTPS), masalan https://.../app/
 
 
 class TelegramBot(threading.Thread):
@@ -35,7 +36,6 @@ class TelegramBot(threading.Thread):
         self.link = None
         self.qr_png = None
         self.ok = False
-        self._sessions = {}   # chat_id -> {"step", "phone", "name"}
         self._offset = 0
 
     # ---------------------------------------------------------------- Telegram API
@@ -111,6 +111,7 @@ class TelegramBot(threading.Thread):
         while not self.ok:
             try:
                 self._build_qr()
+                self._setup_menu()
                 print(f"Telegram bot ishga tushdi: https://t.me/{self.username}", flush=True)
             except (urllib.error.URLError, OSError, KeyError, TimeoutError) as e:
                 print(f"Telegram botga ulanib bo'lmadi: {e}. 5 soniyadan keyin qayta urinaman.", flush=True)
@@ -137,68 +138,66 @@ class TelegramBot(threading.Thread):
             return
         chat_id = msg["chat"]["id"]
         if "contact" in msg:
-            return self._on_contact(chat_id, msg["contact"])
+            return self._on_contact(chat_id, msg.get("from", {}).get("id"), msg["contact"])
         text = (msg.get("text") or "").strip()
         if text.startswith("/start"):
             return self._on_start(chat_id)
         if text == QR_BUTTON:
             return self._on_qr_request(chat_id)
-        if self._sessions.get(chat_id, {}).get("step") == "awaiting_name" and text:
-            return self._on_name(chat_id, text)
 
     def _main_keyboard(self):
         return {"keyboard": [[{"text": QR_BUTTON}]], "resize_keyboard": True}
 
+    def _webapp_button(self, text):
+        return {"inline_keyboard": [[{"text": text, "web_app": {"url": WEBAPP_URL}}]]}
+
+    def _setup_menu(self):
+        """Chat pastidagi "menyu" tugmasi ham web app'ni ochsin."""
+        if WEBAPP_URL:
+            self._call("setChatMenuButton", {"menu_button": {
+                "type": "web_app", "text": "Ro'yxatdan o'tish", "web_app": {"url": WEBAPP_URL}}})
+
     def _on_start(self, chat_id):
         existing = patients.by_telegram_id(chat_id)
+        if not WEBAPP_URL:
+            self._send(chat_id, "Ro'yxatdan o'tish hozircha ishlamayapti. Keyinroq urinib ko'ring.")
+            return
         if existing:
-            self._sessions.pop(chat_id, None)
+            has_face = existing.get("selfie_embedding") is not None or existing.get("embedding") is not None
             self._send(chat_id, f"Qaytib xush kelibsiz, {existing['full_name']}!",
                        reply_markup=self._main_keyboard())
+            if not has_face:
+                self._send(chat_id, "Yuzingiz hali ro'yxatga olinmagan. Kamera sizni tanishi uchun yuzni qo'shing:",
+                           reply_markup=self._webapp_button("📸 Yuzni qo'shish"))
             return
-        self._sessions[chat_id] = {"step": "awaiting_contact"}
         self._send(
             chat_id,
-            "Assalomu alaykum!\n\nKlinikada ro'yxatdan o'tish uchun quyidagi tugmani bosing.",
-            reply_markup={
-                "keyboard": [[{"text": "\U0001F4F1 Telefon raqamni yuborish", "request_contact": True}]],
-                "resize_keyboard": True, "one_time_keyboard": True})
+            "Assalomu alaykum!\n\nKlinikada ro'yxatdan o'tish uchun quyidagi tugmani bosing. "
+            "Ism-familiya, telefon raqami va yuzingizni ro'yxatga olamiz — keyin kamera sizni avtomatik taniydi.",
+            reply_markup=self._webapp_button("📝 Ro'yxatdan o'tish"))
 
-    def _on_contact(self, chat_id, contact):
-        phone = contact.get("phone_number", "")
-        self._sessions[chat_id] = {"step": "awaiting_name", "phone": phone}
-        self._send(chat_id, "Ism va familiyangizni kiriting:", reply_markup={"remove_keyboard": True})
-
-    def _on_name(self, chat_id, name):
-        s = self._sessions.setdefault(chat_id, {"step": "awaiting_name"})
-        s["name"] = name.strip()
-        s["step"] = "awaiting_confirm"
-        self._send(
-            chat_id,
-            f"Ma'lumotlaringiz:\n\n\U0001F464 {s['name']}\n\U0001F4F1 {s.get('phone', '')}\n\n"
-            "Ma'lumotlar to'g'rimi?",
-            reply_markup={"inline_keyboard": [[
-                {"text": "✅ Tasdiqlash", "callback_data": "confirm"},
-                {"text": "✏️ O'zgartirish", "callback_data": "edit"}]]})
+    def _on_contact(self, chat_id, from_id, contact):
+        # Faqat o'z raqami: boshqa odamning kontaktini yuborib, uning nomidan ro'yxatdan o'tib bo'lmasin.
+        if not from_id or contact.get("user_id") != from_id:
+            self._send(chat_id, "Iltimos, faqat o'zingizning raqamingizni yuboring.")
+            return
+        patients.save_contact(from_id, contact.get("phone_number", ""))
+        self._send(chat_id, "✅ Raqam qabul qilindi. Ilovada ro'yxatdan o'tishni davom ettiring.",
+                   reply_markup={"remove_keyboard": True})
 
     def _on_callback(self, cq):
-        chat_id = cq["message"]["chat"]["id"]
-        data = cq.get("data")
         self._call("answerCallbackQuery", {"callback_query_id": cq["id"]})
-        s = self._sessions.get(chat_id)
-        if not s:
-            return
-        if data == "confirm" and s.get("step") == "awaiting_confirm":
-            patients.create_or_update(chat_id, s.get("name", ""), s.get("phone", ""))
-            self._sessions.pop(chat_id, None)
-            self._send(chat_id, "✅ Ro'yxatdan o'tish tugadi!\n\n\U0001F4F1 QR kodim tugmasini bosing va"
-                               " QR'ni kamera oldiga tutib turing — yuzingiz avtomatik bog'lanadi.",
+        if cq.get("data") == "new_qr":
+            self._on_qr_request(cq["message"]["chat"]["id"])
+
+    def registered(self, chat_id, full_name):
+        """Web app'da ro'yxatdan o'tish tugaganda (registry_server'dan) chaqiriladi."""
+        try:
+            self._send(chat_id, f"✅ {full_name}, ro'yxatdan o'tdingiz!\n\n"
+                                "Klinikaga kelganingizda kamera sizni avtomatik taniydi.",
                        reply_markup=self._main_keyboard())
-        elif data == "edit":
-            s["step"] = "awaiting_name"
-            self._send(chat_id, "Ism va familiyangizni qayta kiriting:")
-        elif data == "new_qr":
-            self._on_qr_request(chat_id)
+        except (urllib.error.URLError, OSError, TimeoutError) as e:
+            print(f"Telegram xabar yuborilmadi: {e}", flush=True)
 
     def _on_qr_request(self, chat_id):
         p = patients.by_telegram_id(chat_id)

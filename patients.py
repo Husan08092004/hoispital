@@ -3,6 +3,7 @@
 store.py'dagi bazani (DB_PATH, _lock, _db) qayta ishlatadi — alohida ulanish yo'q.
 Oddiy tashrifchidan farqi: kun bo'yicha tozalanmaydi, Telegram orqali ism/telefon bilan bog'langan.
 """
+import base64
 import os
 import threading
 
@@ -32,6 +33,14 @@ def init():
             " patient_id INTEGER NOT NULL, entry_ts TEXT NOT NULL, exit_ts TEXT,"
             " status TEXT NOT NULL CHECK (status IN ('open','closed')))")
         con.execute("CREATE INDEX IF NOT EXISTS idx_visits_patient ON patient_visits(patient_id)")
+        cols = {r[1] for r in con.execute("PRAGMA table_info(patients)")}
+        if "selfie_embedding" not in cols:
+            # Web app (telefon kamerasi) orqali olingan yuz izi. `embedding` — klinika kamerasidan olingani.
+            con.execute("ALTER TABLE patients ADD COLUMN selfie_embedding BLOB")
+        # Telegram'da tasdiqlangan telefon raqamlari (web app ro'yxatdan o'tishidan oldin).
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS telegram_contacts (telegram_user_id INTEGER PRIMARY KEY,"
+            " phone TEXT NOT NULL, ts TEXT NOT NULL)")
 
 
 def patient_code(pid):
@@ -123,15 +132,43 @@ def create_or_update(tg_id, full_name, phone):
         return cur.lastrowid, full_name
 
 
+def save_contact(tg_id, phone):
+    """Bot qabul qilgan, egasi tasdiqlangan telefon raqami (contact.user_id == yuboruvchi)."""
+    with _lock, _db() as con:
+        con.execute("INSERT INTO telegram_contacts(telegram_user_id, phone, ts) VALUES (?,?,?)"
+                    " ON CONFLICT(telegram_user_id) DO UPDATE SET phone=excluded.phone, ts=excluded.ts",
+                    (tg_id, phone.strip(), now_ts()))
+
+
+def contact_of(tg_id):
+    with _lock, _db() as con:
+        r = con.execute("SELECT phone FROM telegram_contacts WHERE telegram_user_id=?", (tg_id,)).fetchone()
+        return r["phone"] if r else None
+
+
+def set_selfie(patient_id, emb):
+    """Web app orqali olingan yuz izi. `updated` yangilanadi — noutbuk keyingi sinxronda oladi."""
+    with _lock, _db() as con:
+        cur = con.execute("UPDATE patients SET selfie_embedding=?, updated=? WHERE id=?",
+                          (emb.astype(np.float32).tobytes(), now_ts(), patient_id))
+        if cur.rowcount == 0:
+            raise ValueError("Bemor topilmadi")
+
+
 def changed_since(since=None):
-    """Registry serveri uchun: `since` dan keyin o'zgargan bemorlar (yuz izisiz — u faqat noutbukda)."""
-    sql = "SELECT id, full_name, phone, telegram_user_id, updated FROM patients"
+    """Registry serveri uchun: `since` dan keyin o'zgargan bemorlar. Klinika kamerasidagi iz (`embedding`)
+    berilmaydi, faqat web app'dagi selfi izi (base64)."""
+    sql = "SELECT id, full_name, phone, telegram_user_id, selfie_embedding, updated FROM patients"
     args = ()
     if since:
         sql += " WHERE updated >= ?"
         args = (since,)
     with _lock, _db() as con:
-        return [dict(r) for r in con.execute(sql + " ORDER BY updated, id", args)]
+        rows = [dict(r) for r in con.execute(sql + " ORDER BY updated, id", args)]
+    for r in rows:
+        blob = r["selfie_embedding"]
+        r["selfie_embedding"] = base64.b64encode(blob).decode("ascii") if blob else None
+    return rows
 
 
 def upsert_from_registry(row):
@@ -150,11 +187,16 @@ def upsert_from_registry(row):
             "UPDATE patients SET telegram_user_id=NULL WHERE telegram_user_id=? AND id<>?",
             (row["telegram_user_id"], row["id"]))
         ts = now_ts()
+        selfie = row.get("selfie_embedding")
+        selfie = base64.b64decode(selfie) if selfie else None
+        if selfie is not None and len(selfie) != 128 * 4:
+            selfie = None   # buzilgan yoki boshqa modeldan kelgan iz — e'tiborsiz
         con.execute(
-            "INSERT INTO patients(id, full_name, phone, telegram_user_id, embedding, created, updated)"
-            " VALUES (?,?,?,?,NULL,?,?) ON CONFLICT(id) DO UPDATE SET full_name=excluded.full_name,"
-            " phone=excluded.phone, telegram_user_id=excluded.telegram_user_id",
-            (row["id"], row["full_name"], row["phone"], row["telegram_user_id"], ts, ts))
+            "INSERT INTO patients(id, full_name, phone, telegram_user_id, embedding, selfie_embedding,"
+            " created, updated) VALUES (?,?,?,?,NULL,?,?,?) ON CONFLICT(id) DO UPDATE SET"
+            " full_name=excluded.full_name, phone=excluded.phone, telegram_user_id=excluded.telegram_user_id,"
+            " selfie_embedding=excluded.selfie_embedding",
+            (row["id"], row["full_name"], row["phone"], row["telegram_user_id"], selfie, ts, ts))
 
 
 def enroll_face(patient_id, emb):
@@ -176,10 +218,12 @@ def delete_patient(pid):
 def match_patient(emb):
     """(patient_id, full_name, score) yoki (None, None, 0.0). Kunlar bo'yicha cheklanmagan — doimiy shaxs."""
     with _lock, _db() as con:
-        rows = con.execute("SELECT id, full_name, embedding FROM patients WHERE embedding IS NOT NULL").fetchall()
+        rows = con.execute("SELECT id, full_name, embedding, selfie_embedding FROM patients"
+                           " WHERE embedding IS NOT NULL OR selfie_embedding IS NOT NULL").fetchall()
     best, score = None, MATCH_THRESHOLD
     for r in rows:
-        s = float(np.dot(emb, _vec(r["embedding"])))
+        # Ikkala izdan (klinika kamerasi va telefon selfisi) qaysi biri yaqinroq bo'lsa, o'sha olinadi.
+        s = max(float(np.dot(emb, _vec(r[col]))) for col in ("embedding", "selfie_embedding") if r[col])
         if s > score:
             best, score = r, s
     return (best["id"], best["full_name"], score) if best else (None, None, 0.0)
@@ -226,7 +270,7 @@ def cancel_last_event(patient_id, direction):
 # ------------------------------ ro'yxat / profil ----------------------------- #
 def list_patients(q=None, since=None):
     """Telefon har doim maxfiylashtirilgan ko'rinishda qaytadi (RBAC hali yo'q)."""
-    sql = "SELECT id, full_name, phone, embedding, created, updated FROM patients"
+    sql = "SELECT id, full_name, phone, embedding, selfie_embedding, created, updated FROM patients"
     args = []
     clauses = []
     if q:
@@ -241,14 +285,16 @@ def list_patients(q=None, since=None):
     with _lock, _db() as con:
         rows = con.execute(sql, args).fetchall()
     return [{"id": r["id"], "code": patient_code(r["id"]), "full_name": r["full_name"],
-            "phone": _mask_phone(r["phone"]), "enrolled": r["embedding"] is not None,
+            "phone": _mask_phone(r["phone"]), "enrolled": r["embedding"] is not None or r["selfie_embedding"] is not None,
+            "camera_face": r["embedding"] is not None, "selfie_face": r["selfie_embedding"] is not None,
             "created": r["created"], "updated": r["updated"]}
             for r in rows]
 
 
 def get_patient(pid):
     with _lock, _db() as con:
-        r = con.execute("SELECT id, full_name, phone, embedding, created, updated FROM patients WHERE id=?",
+        r = con.execute("SELECT id, full_name, phone, embedding, selfie_embedding, created, updated"
+                        " FROM patients WHERE id=?",
                         (pid,)).fetchone()
         if not r:
             return None
@@ -256,5 +302,6 @@ def get_patient(pid):
             "SELECT entry_ts, exit_ts, status FROM patient_visits WHERE patient_id=? ORDER BY id DESC LIMIT 50",
             (pid,))]
     return {"id": r["id"], "code": patient_code(r["id"]), "full_name": r["full_name"],
-            "phone": _mask_phone(r["phone"]), "enrolled": r["embedding"] is not None,
+            "phone": _mask_phone(r["phone"]), "enrolled": r["embedding"] is not None or r["selfie_embedding"] is not None,
+            "camera_face": r["embedding"] is not None, "selfie_face": r["selfie_embedding"] is not None,
             "created": r["created"], "updated": r["updated"], "visits": visits}

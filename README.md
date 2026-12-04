@@ -415,7 +415,7 @@ Bemor ─► Telegram ─► VPS: registry_server.py (bot + bemorlar ro'yxati + 
 ```
 
 - Noutbuk har 10 soniyada VPS'dan yangi bemorlarni oladi. Bemor id'lari ikkala joyda bir xil.
-- **Yuz izlari VPS'ga yuborilmaydi**, ular faqat noutbukda saqlanadi.
+- Klinika kamerasidan olingan yuz izlari faqat noutbukda qoladi. Web app'dagi **selfi izi** VPS'da hisoblanadi va saqlanadi, keyin noutbukka sinxron qilinadi (13-bo'lim).
 - Kamera QR'ni o'qisa, token VPS'da tekshiriladi. Bemorga xabar VPS'dagi bot orqali boradi.
 - Bemorni saytdan o'chirish uni VPS'dan ham o'chiradi.
 - Internet uzilsa, kamera va sanash ishlayveradi. Faqat yangi ro'yxatdan o'tganlar va QR check-in kutib turadi.
@@ -425,3 +425,33 @@ Bemor ─► Telegram ─► VPS: registry_server.py (bot + bemorlar ro'yxati + 
 **Noutbuk `.env`:** `REGISTRY_URL` va `REGISTRY_SECRET` (VPS'dagi bilan bir xil). Bu yerda `TELEGRAM_BOT_TOKEN` **bo'lmasligi kerak**: bitta tokenni ikki joyda ishlatib bo'lmaydi.
 
 Kodni yangilash: o'zgargan fayllarni (`envfile.py store.py patients.py checkin.py telegram_bot.py registry_server.py`) `/opt/clinic-bot/` ga ko'chirib, `systemctl restart clinic-bot`.
+
+---
+
+## 13. Web app: ro'yxatdan o'tish va yuzni qo'shish
+
+Bemor klinikaga kelmasdan, telefonidan ro'yxatdan o'tadi. Bot: **@Klinikamehmonibot**, web app: `https://ip-93-115-20-254-159908.vps.hosted-by-mvps.net/app/` (faqat Telegram ichida ishlaydi).
+
+1. Bemor botda `/start` bosadi yoki pastdagi **"Ro'yxatdan o'tish"** menyu tugmasini bosadi. Telegram ichida web app ochiladi.
+2. **Rozilik.** Qanday ma'lumot olinishi va nima uchunligi ko'rsatiladi. Belgi qo'yilmasa davom etib bo'lmaydi.
+3. **Telefon.** "Raqamni ulashish" tugmasi bosilganda Telegram raqamni botga yuboradi. Bot raqam aynan shu foydalanuvchiniki ekanini tekshiradi (`contact.user_id`), shuning uchun boshqaning raqamini yuborib bo'lmaydi.
+4. **Ism-familiya.**
+5. **Yuz (Face ID uslubi).** Doira ichida old kamera, atrofida chiziqchali halqa. Hech qanday tugma bosilmaydi:
+   - avval bemor yuzini doiraga joylaydi; yuz markazda, yaqin va to'g'ri qaragan bo'lsa, 3 ta kadr o'zi olinadi;
+   - keyin **o'ngga → chapga → tepaga → pastga** buriladi. Har bir tomonda bosh yetarlicha burilganda (~20°) kadr o'zi olinadi, halqaning o'sha qismi yashil bo'ladi;
+   - telefon har ~0.25 soniyada kichik kadrni `/webapp/pose` ga yuboradi. VPS YuNet'ning 5 nuqtasi bo'yicha bosh holatini hisoblaydi (~40 ms).
+6. VPS yakunda har bir kadrni **qayta tekshiradi**: yuz bitta, hamma kadrda o'sha odam, bosh haqiqatan aytilgan tomonga burilgan. Yuz izi to'g'ri qaragan kadrlardan olinadi, burilgan kadrlar kichik vazn bilan qo'shiladi (eshik ustidagi kamera yuzni burchak ostida ko'radi). Model klinika kamerasidagi bilan **aynan bir xil** (YuNet + SFace). **Rasmlar saqlanmaydi**, faqat 128 ta sondan iborat iz saqlanadi.
+7. Noutbuk 10 soniya ichida izni oladi. Kamera bemorni taniganda, u klinika kamerasida yozilgan iz (bo'lsa) va selfi izidan qaysi biriga yaqinroq bo'lsa, shu bilan solishtiradi.
+
+**Xavfsizlik:** web app'ning har bir so'rovi Telegram `initData` imzosi bilan tekshiriladi (bot tokeni bilan HMAC, 24 soatdan eski bo'lsa rad etiladi). Bitta foydalanuvchi yuzni 5 soniyada bir martadan ko'p yubora olmaydi.
+
+**Cheklovlar:**
+- Telefon selfisi va eshik kamerasidagi tasvir bir-biridan farq qiladi: masofa, burchak, yorug'lik boshqacha. Shuning uchun tanish ishonchi past chiqishi mumkin. Haqiqiy kamerada bir necha kun sinab ko'ring. Kerak bo'lsa, bemorni reception'da **"Yuzni ro'yxatga olish"** tugmasi yoki QR check-in bilan klinika kamerasidan ham qo'shing: ikkala iz birga ishlatiladi.
+- Bosh burilishlari oddiy jonlilik tekshiruvi vazifasini bajaradi: qotib turgan bitta rasm bilan o'tib bo'lmaydi. Lekin oldindan yozib olingan video bilan, nazariy jihatdan, aldash mumkin.
+- Telegram Desktop (Windows) eski Edge WebView ishlatadi, u yerda jonli kamera ishlamaydi. Yuzni telefondan qo'shish kerak.
+
+**Muhim:** selfi izi biometrik ma'lumot hisoblanadi va **VPS'da saqlanadi**. 8-bo'limdagi talablar (rozilik, qonun) bunga ham tegishli. Rozilik matni web app'ning birinchi qadamida ko'rsatiladi.
+
+Yangi fayllar: [webapp/index.html](webapp/index.html) (web app), [face_enroll.py](face_enroll.py) (selfidan yuz izi), [webapp_auth.py](webapp_auth.py) (Telegram imzosini tekshirish), [tests/test_webapp.py](tests/test_webapp.py).
+
+VPS'ga yangilash: `face_enroll.py webapp_auth.py` va `webapp/` papkasini ham ko'chiring, `models/` ga `face_detection_yunet_2023mar.onnx` va `face_recognition_sface_2021dec.onnx` ni qo'ying. VPS `.env` da `WEBAPP_URL=https://.../app/` bo'lsin.
