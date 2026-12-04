@@ -57,7 +57,6 @@ const App = (() => {
       const g = x => `Erkak ${x.male} · Ayol ${x.female} · Noma'lum ${x.unknown}`;
       $('g-in').textContent = g(d.genders.in);
       $('g-out').textContent = g(d.genders.out);
-      $('k-inside').textContent = d.date === d.today ? d.inside : '–';
       $('k-frame').textContent = `Hozir kadrda: ${d.camera.in_frame}`;
       $('k-unique').textContent = d.unique;
       $('k-repeat').textContent = d.repeat > 0 ? `${d.repeat} ta qayta kirish` : "Qayta kirganlar yo'q";
@@ -74,6 +73,53 @@ const App = (() => {
       $('cam').textContent = "Server bilan aloqa yo'q";
       $('cam').className = 'bad';
     }
+    loadOccupancy();
+    loadDwell();
+  }
+
+  // ------------------------------------------------------------ ichkarida / kutish vaqti
+  async function loadOccupancy() {
+    try {
+      const o = await (await fetch('/api/occupancy')).json();
+      $('k-inside').textContent = o.count;
+      if (o.confidence === 'low' && o.pending.length) {
+        $('k-occ-warn').innerHTML = `<span class="bad">⚠ ${o.pending.length} ta kirish chiqishi ko'rinmagan</span> ` +
+          `<button type="button" id="occ-reconcile-btn">Yopish</button>`;
+        $('occ-reconcile-btn').onclick = reconcileOccupancy;
+      } else {
+        $('k-occ-warn').textContent = '';
+      }
+    } catch { /* keyingi davrda qayta urinamiz */ }
+  }
+
+  async function reconcileOccupancy() {
+    const o = await (await fetch('/api/occupancy')).json();
+    if (!o.pending.length) return;
+    const ids = o.pending.map(p => p.event_id);
+    const r = await post('/api/occupancy/reconcile',
+      { event_ids: ids, reason: "Administrator qo'lda yopdi: kamera chiqishni ko'rmagan" });
+    if (r.ok) { toast(`${ids.length} ta yozuv yopildi`); loadOccupancy(); }
+    else toast('Xatolik yuz berdi', true);
+  }
+
+  const DWELL_LABELS = { '0-30s': '0–30 soniya', '30s-2min': '30 soniya – 2 daqiqa', '2-5min': '2–5 daqiqa',
+    '5-10min': '5–10 daqiqa', '10min+': "10 daqiqadan ko'p" };
+
+  async function loadDwell() {
+    try {
+      const date = $('date');
+      const q = date.value ? `?date=${date.value}` : '';
+      const d = await (await fetch('/api/dwell' + q)).json();
+      if (!d.n) { $('dwell').innerHTML = '<div class="empty">Bu kunda hali yopilgan tashrif yo\'q.</div>'; return; }
+      const fmt = s => s < 60 ? `${Math.round(s)}s` : `${Math.round(s / 60)} daq`;
+      const max = Math.max(1, ...Object.values(d.buckets));
+      $('dwell').innerHTML =
+        `<p class="note">O'rtacha ${fmt(d.avg)} · Mediana ${fmt(d.median)} · Eng ko'pi ${fmt(d.max)} (${d.n} ta tashrif)</p>` +
+        Object.entries(d.buckets).map(([k, v]) =>
+          `<div class="dwell-row"><span>${DWELL_LABELS[k] || k}</span>` +
+          `<div class="dwell-bar"><div style="width:${v ? Math.max(4, v / max * 100) : 0}%"></div></div><b>${v}</b></div>`
+        ).join('');
+    } catch { /* keyingi davrda qayta urinamiz */ }
   }
 
   function chart(h) {

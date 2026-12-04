@@ -35,8 +35,11 @@ STATIC = BASE / "static"
 MODELS = BASE / "models"
 MODEL_PATH = MODELS / "yolo11s.pt" if (MODELS / "yolo11s.pt").exists() else MODELS / "yolov8n.pt"
 TRACKER = str(MODELS / "tracker.yaml")
-DETECT_SIZE = 512
+# 512 -> 640: yon-yonma yurgan ikki odam ko'proq piksel bilan ajratiladi (benchmarklandi: CPU'da
+# 512=~7.3 FPS, 640=~5.3 FPS, 960=~2.8 FPS — 960+ bu mashinada kuzatuv uzilishiga olib keladi).
+DETECT_SIZE = 640
 MAX_WIDTH = 1280
+DEBUG = os.environ.get("CAMERA_DEBUG", "").strip() == "1"  # 1 bo'lsa: xom YOLO/kuzatuv qarorlari konsolga
 GENDER_UZ = {"male": "Erkak", "female": "Ayol"}
 
 HOST = os.environ.get("HOST", "127.0.0.1")
@@ -596,6 +599,8 @@ class PeopleCounter(threading.Thread):
 
     def _apply(self, d, now, test):
         """counting.py qarorini bajaradi: real rejimda bazaga, test rejimida test lentasiga."""
+        if DEBUG:
+            print(f"[DECIDE] tid={d.tid} kind={d.kind} dir={d.direction} test={test}", flush=True)
         if d.kind == "count":
             self._flash[d.tid] = ("KIRDI" if d.direction == "in" else "CHIQDI",
                                   IN_BGR if d.direction == "in" else OUT_BGR, now + self.FLASH)
@@ -672,6 +677,22 @@ class PeopleCounter(threading.Thread):
             self.active = self.lines
             self.lines.configure(cfg["line"], cfg["entry_side"], w, h)
 
+        if DEBUG and self._frame_no % 30 == 0:
+            print(f"[FRAME] original={full.shape[1]}x{full.shape[0]} yolo_input={w}x{h} "
+                  f"imgsz_param={DETECT_SIZE}", flush=True)
+
+        raw_n = None
+        if DEBUG:
+            # Ikki marta bir xil kadrda ishga tushiramiz: iou=1.0 bilan NMS deyarli hech narsani
+            # yutmaydi (deyarli "xom" soni), haqiqiy iou (model.track pastda, standart 0.7) bilan esa
+            # chindan ishlatiladigan natija. Farq bo'lsa — NMS ikki odamdan birini yutayotgan bo'ladi.
+            try:
+                raw_res = model.predict(frame, classes=[0], conf=s["confidence"], imgsz=DETECT_SIZE,
+                                        iou=1.0, agnostic_nms=False, max_det=300, verbose=False)[0]
+                raw_n = len(raw_res.boxes) if raw_res.boxes is not None else 0
+            except Exception as e:
+                print(f"[DETECT] diagnostika xatosi (e'tiborsiz qoldirildi): {e}", flush=True)
+
         res = model.track(frame, persist=True, classes=[0], conf=s["confidence"],
                           imgsz=DETECT_SIZE, tracker=TRACKER, verbose=False)[0]
         boxes = res.boxes
@@ -679,6 +700,20 @@ class PeopleCounter(threading.Thread):
         ids = boxes.id.int().tolist() if boxes is not None and boxes.id is not None else [None] * len(xyxy)
         confs = boxes.conf.tolist() if boxes is not None else []
         self.in_frame = len(xyxy)
+        if DEBUG:
+            raw = ", ".join(f"id={t} box=({x1:.0f},{y1:.0f},{x2:.0f},{y2:.0f}) conf={c:.2f}"
+                            for t, (x1, y1, x2, y2), c in zip(ids, xyxy, confs))
+            nms_note = " <<< NMS bir detektsiyani yutgan bo'lishi mumkin" if raw_n is not None and raw_n > len(xyxy) else ""
+            print(f"[DETECT] raw(iou=1.0)={raw_n} post_nms(iou=0.7)={len(xyxy)}{nms_note}  {raw}", flush=True)
+            if ids and len(set(i for i in ids if i is not None)) != len([i for i in ids if i is not None]):
+                print(f"[DETECT] !!! BIR XIL TRACK ID IKKI RAMKAGA BERILDI: {ids}", flush=True)
+            try:
+                trk = model.predictor.trackers[0]
+                print(f"[TRACK] tracked={[t.track_id for t in trk.tracked_stracks]} "
+                      f"lost={[t.track_id for t in trk.lost_stracks]} "
+                      f"removed={[t.track_id for t in trk.removed_stracks][-5:]}", flush=True)
+            except (AttributeError, IndexError):
+                pass
         self._frame_no += 1
         if self._checkin is None and self._frame_no % self.QR_SCAN_EVERY == 0:
             self._scan_checkin_qr(frame, now)
@@ -704,6 +739,7 @@ class PeopleCounter(threading.Thread):
                 self._seen[tid] = now
                 self._conf[tid] = float(conf)
                 path = self._paths.setdefault(tid, [])
+                prev_center = path[-1][1] if path else None
                 path.append((now, (x1 / w, y1 / h, x2 / w, y2 / h)))
                 if len(path) > 600:                      # uzoq turgan odam: har ikkinchi nuqtani qoldiramiz
                     self._paths[tid] = path[::2]
@@ -713,6 +749,10 @@ class PeopleCounter(threading.Thread):
                     decisions = self.lines.update(tid, cx, cy, now)
                 else:
                     decisions = []
+                if DEBUG and (decisions or prev_center is None):
+                    cur_c = ((x1 + x2) / 2 / w, (y2) / h)
+                    print(f"[COUNT] tid={tid} prev={prev_center} cur={cur_c} "
+                          f"decisions={[(d.kind, d.direction) for d in decisions]}", flush=True)
                 for d in decisions:
                     self._apply(d, now, bool(test))
                 last = self.active.last_direction(tid) if self.active else None
@@ -730,9 +770,16 @@ class PeopleCounter(threading.Thread):
             if label:
                 cv2.putText(frame, label.strip(), (int(x1) + 4, int(y1) + 20),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+            if DEBUG:
+                cv2.putText(frame, f"{conf * 100:.0f}%", (int(x1) + 4, int(y2) - 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
             flash = self._flash.get(tid)
             if flash and now < flash[2]:
                 self._draw_badge(frame, flash[0], flash[1], int(x1), int(y1))
+
+        if DEBUG:
+            hud = f"FPS {self.fps:4.1f}  aniqlangan {len(xyxy)}  treklar {len(self._seen)}"
+            cv2.putText(frame, hud, (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
 
         # eshikda g'oyib bo'lganlar / yangi tomonga o'tib kadrdan chiqib ketganlar
         if self.active:
@@ -913,6 +960,16 @@ class Handler(BaseHTTPRequestHandler):
             data["door"] = counter.auto_status()
             data["today"] = store.today()
             self._json(data)
+        elif url.path == "/api/occupancy":
+            self._json(store.occupancy_status())
+        elif url.path == "/api/dwell":
+            day = q.get("date", [""])[0].strip() or None
+            if day:
+                try:
+                    dt.date.fromisoformat(day)
+                except ValueError:
+                    return self._json({"error": "Sana noto'g'ri"}, 400)
+            self._json(store.dwell_stats(day))
         elif url.path == "/api/settings":
             self._json(settings.get())
         elif url.path == "/api/door/auto":
@@ -956,6 +1013,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            if path == "/api/occupancy/reconcile":
+                body = self._body()
+                ids = body.get("event_ids") or []
+                if not isinstance(ids, list) or not ids:
+                    raise ValueError("event_ids bo'sh bo'lmasligi kerak")
+                n = store.reconcile(ids, str(body.get("reason", "")).strip())
+                return self._json({"reconciled": n, "occupancy": store.occupancy_status()})
             if path == "/api/settings":
                 body = self._body()
                 saved = settings.update(body)

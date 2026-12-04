@@ -56,6 +56,9 @@ def init():
             " day TEXT NOT NULL, embedding BLOB, gender TEXT, first_seen TEXT,"
             " last_seen TEXT, visits INTEGER NOT NULL DEFAULT 0)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_visitors_day ON visitors(day)")
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS occupancy_adjustments (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " event_id INTEGER NOT NULL, reason TEXT, created TEXT NOT NULL)")
     purge_old_faces()
 
 
@@ -213,4 +216,125 @@ def day_stats(day):
         "genders": genders,
         "hourly": hourly,
         "recent": recent,
+    }
+
+
+# ------------------------------ ichkarida / kutish vaqti -------------------- #
+# Oddiy "bugungi KIRDI - CHIQDI" formulasi kamera har doim chiqishni ko'rmasa (masalan, odam
+# eshikdan uzoqda, detektsiya o'tkazib yuborgan lahzada) xato to'planib boradi: CHIQDI yozilmagan
+# "KIRDI" abadiy "ichkarida" bo'lib qolaveradi. Shuning uchun har bir shaxs (xodim/bemor/tashrifchi/
+# noma'lum track) uchun KIRDI->CHIQDI juftlarini (seanslarni) tuzamiz: juft topilmagan "KIRDI" —
+# haqiqatan hali ichkarida YOKI chiqish o'tkazib yuborilgan bo'lishi mumkin. Buni ajratish uchun:
+# STALE_HOURS'dan ko'p vaqt o'tgan bo'lsa — "ehtimol o'tkazib yuborilgan", ishonch pastga tushadi va
+# administrator qo'lda "yopishi" (reconcile) mumkin.
+STALE_HOURS = 3
+
+
+def _identity_key(r):
+    """Bitta jismoniy odamni kuzatish uchun: xodim/bemor/tashrifchi identifikatori, bo'lmasa track_id
+    (eng ishonchsizi — faqat shu ishga tushirish davomida, jarayon qayta boshlansa ID'lar takrorlanadi)."""
+    if r["staff_id"]:
+        return ("s", r["staff_id"])
+    if r["patient_id"]:
+        return ("p", r["patient_id"])
+    if r["visitor_id"]:
+        return ("v", r["visitor_id"])
+    return ("t", r["track_id"])
+
+
+def _sessions(con):
+    """Barcha hodisalarni xronologik tartibda KIRDI->CHIQDI juftlariga (seanslarga) ajratadi.
+    Har bir identity uchun navbat (FIFO): CHIQDI kelganda eng eski ochiq KIRDI yopiladi — bu
+    "ikki marta KIRDI, oralig'ida CHIQDI yo'qolgan" holatni ham oqilona hisoblaydi (eng eskisi yopiladi,
+    keyingisi hali ochiq qoladi)."""
+    rows = con.execute(
+        "SELECT id, ts, direction, track_id, visitor_id, patient_id, staff_id FROM events"
+        " ORDER BY ts, id").fetchall()
+    reconciled = {r[0] for r in con.execute("SELECT event_id FROM occupancy_adjustments")}
+    open_q, sessions = {}, []
+    for r in rows:
+        key = _identity_key(r)
+        if r["direction"] == "in":
+            s = {"key": key, "in_id": r["id"], "in_ts": r["ts"], "out_id": None, "out_ts": None,
+                 "patient_id": r["patient_id"], "visitor_id": r["visitor_id"], "staff_id": r["staff_id"],
+                 "reconciled": r["id"] in reconciled}
+            sessions.append(s)
+            open_q.setdefault(key, []).append(s)
+        else:
+            q = open_q.get(key)
+            if q:
+                s = q.pop(0)
+                s["out_id"], s["out_ts"] = r["id"], r["ts"]
+    return sessions
+
+
+def occupancy_status(stale_hours=STALE_HOURS):
+    """Hozir ichkarida: tasdiqlangan (confirmed) va "ehtimol chiqishi o'tkazib yuborilgan" (pending,
+    administrator tasdig'ini kutayotgan) deb ikkiga bo'linadi. confidence: hech qanday pending
+    bo'lmasa "high", aks holda "low" — frontend shu asosda ogohlantirish ko'rsatadi."""
+    now = dt.datetime.now()
+    with _lock, _db() as con:
+        sessions = _sessions(con)
+        last = con.execute("SELECT created FROM occupancy_adjustments ORDER BY created DESC LIMIT 1").fetchone()
+    confirmed, pending = [], []
+    for s in sessions:
+        if s["out_ts"] is not None or s["reconciled"]:
+            continue
+        age_h = (now - dt.datetime.strptime(s["in_ts"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
+        (pending if age_h >= stale_hours else confirmed).append(s)
+    with _lock, _db() as con:
+        try:
+            names = {r["id"]: r["full_name"] for r in con.execute("SELECT id, full_name FROM patients")}
+        except sqlite3.OperationalError:          # patients.init() hali chaqirilmagan bo'lishi mumkin
+            names = {}
+    pending_out = [{"event_id": s["in_id"], "since": s["in_ts"],
+                    "who": names.get(s["patient_id"]) or (f"Tashrifchi #{s['visitor_id']}" if s["visitor_id"] else "Noma'lum")}
+                   for s in pending]
+    return {
+        "count": len(confirmed),
+        "confidence": "low" if pending else "high",
+        "pending": pending_out,
+        "last_reconciled": last["created"] if last else None,
+    }
+
+
+def reconcile(event_ids, reason=""):
+    """Administrator "ehtimol o'tkazib yuborilgan" KIRDI'larni qo'lda yopadi (CHIQDI deb hisoblanadi)."""
+    now = now_ts()
+    with _lock, _db() as con:
+        valid = {r[0] for r in con.execute(
+            "SELECT id FROM events WHERE direction='in' AND id IN (%s)" % ",".join("?" * len(event_ids)),
+            list(event_ids))} if event_ids else set()
+        for eid in valid:
+            con.execute("INSERT INTO occupancy_adjustments(event_id, reason, created) VALUES (?,?,?)",
+                        (eid, reason, now))
+        return len(valid)
+
+
+DWELL_BUCKETS = (("0-30s", 30), ("30s-2min", 120), ("2-5min", 300), ("5-10min", 600), ("10min+", None))
+
+
+def dwell_stats(day=None):
+    """Yopilgan (KIRDI+CHIQDI juftlashgan) seanslar bo'yicha necha daqiqa ichkarida bo'lish statistikasi.
+    day berilsa — faqat o'sha kuni kirganlar (YYYY-MM-DD)."""
+    with _lock, _db() as con:
+        sessions = _sessions(con)
+    closed = [s for s in sessions if s["out_ts"] and (not day or s["in_ts"].startswith(day))]
+    durations = sorted(
+        (dt.datetime.strptime(s["out_ts"], "%Y-%m-%d %H:%M:%S")
+         - dt.datetime.strptime(s["in_ts"], "%Y-%m-%d %H:%M:%S")).total_seconds()
+        for s in closed)
+    n = len(durations)
+    buckets = {label: 0 for label, _ in DWELL_BUCKETS}
+    for d in durations:
+        for label, upto in DWELL_BUCKETS:
+            if upto is None or d < upto:
+                buckets[label] += 1
+                break
+    return {
+        "n": n,
+        "avg": round(sum(durations) / n, 1) if n else 0,
+        "median": durations[n // 2] if n else 0,
+        "max": durations[-1] if n else 0,
+        "buckets": buckets,
     }
